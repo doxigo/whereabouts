@@ -153,6 +153,8 @@ import Foundation
     let blocks = parseResolvers(scutil)
     check(blocks == [ResolverBlock(nameservers: ["100.64.0.53"], iface: "utun4")], "scutil parse: \(blocks)")
     check(isTunnelInterface("utun4") && !isTunnelInterface("en0"), "tunnel interfaces")
+    check(routeInterface("   route to: 100.64.0.1\n    gateway: 10.33.0.2\n  interface: utun22\n      flags: <UP>\n") == "utun22"
+          && routeInterface("route: writing to routing socket: not in table\n") == nil, "route lookup names the interface a resolver leaves from")
     check(dnsEgress("\"45.13.191.194\"\n") == "45.13.191.194", "DNS egress: resolver address")
     check(dnsEgress("\"172.253.1.2\"\n\"edns0-client-subnet 45.13.191.0/24\"\n") == "45.13.191.0", "DNS egress: client subnet wins")
     check(dnsEgress(";; connection timed out; no servers could be reached\n") == nil, "DNS egress: timeout")

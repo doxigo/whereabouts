@@ -263,7 +263,7 @@ enum KillSwitch {
     private static func sleepPeers(_ lookups: [String]) -> [String] {
         guard let probe = lookups.first(where: { !$0.contains(":") }),
               let route = try? runSync("/sbin/route", ["-n", "get", probe], timeout: 3),
-              isTunnelInterface(route.firstMatch(of: /interface: (\S+)/).map { String($0.1) }) else { return [] }
+              isTunnelInterface(routeInterface(route)) else { return [] }
         let netstat = ["inet", "inet6"].compactMap { try? runSync("/usr/sbin/netstat", ["-anl", "-f", $0], timeout: 3) }.joined(separator: "\n")
         return directPeers(netstat, local: Set(physicalAddresses())).filter { !lookups.contains($0) }
     }

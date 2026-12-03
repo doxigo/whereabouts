@@ -214,6 +214,28 @@ func isTunnelInterface(_ name: String?) -> Bool {
     return ["utun", "ipsec", "ppp", "tun", "tap", "wg"].contains { name.hasPrefix($0) }
 }
 
+/// The interface `route -n get` says packets leave from. Where an address is configured says nothing about this.
+func routeInterface(_ routeOutput: String) -> String? {
+    routeOutput.firstMatch(of: /interface: (\S+)/).map { String($0.1) }
+}
+
+/// Whether the kernel has a route and a source address for IPv6 beyond this network. Sends nothing:
+/// connecting a UDP socket only makes the kernel pick them. A router that advertises itself without
+/// handing out an address leaves NWPath saying IPv6 is supported while nothing can leave over it.
+func canRouteIPv6() -> Bool {
+    let fd = socket(AF_INET6, SOCK_DGRAM, 0)
+    guard fd >= 0 else { return true }
+    defer { close(fd) }
+    var addr = sockaddr_in6()
+    addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+    addr.sin6_family = sa_family_t(AF_INET6)
+    addr.sin6_port = UInt16(53).bigEndian
+    inet_pton(AF_INET6, "2001:4860:4860::8888", &addr.sin6_addr)
+    return withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0 }
+    }
+}
+
 // MARK: - Geolocation providers
 
 /// In the order they're asked. The raw value is the name the timeline shows.

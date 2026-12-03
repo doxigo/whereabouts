@@ -397,7 +397,7 @@ final class Monitor {
 
     var pathSupportsIPv6: Bool? {
         guard let path = pathMonitor?.currentPath, path.status == .satisfied else { return nil }
-        return path.supportsIPv6
+        return path.supportsIPv6 && canRouteIPv6()
     }
 
     /// VPN connect/disconnect or Wi-Fi switch. NWPathMonitor reports the change;

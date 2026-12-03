@@ -136,7 +136,7 @@ struct StatusView: View {
                 leakRow("DNS resolvers", tone: m.leak.dns.state.tone, label: m.leak.dns.label,
                         message: m.leak.dns.message, isLeak: m.leak.dns.state == .leak,
                         details: m.leak.dns.resolvers.map {
-                            [$0.address, $0.iface, $0.country ?? (isLoopbackAddress($0.address) ? "this Mac" : $0.isPrivate ? "local network" : nil)].compactMap { $0 }.joined(separator: " · ")
+                            [$0.address, $0.iface, $0.country ?? (isLoopbackAddress($0.address) ? "this Mac" : $0.isPrivate && !isTunnelInterface($0.iface) ? "local network" : nil)].compactMap { $0 }.joined(separator: " · ")
                         })
             }
         }

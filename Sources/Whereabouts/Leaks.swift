@@ -85,10 +85,10 @@ func unansweredExitCheck(_ transport: String) -> ExitCheck {
 /// An IPv4 echo alone says nothing about the route an IPv6 connection could take.
 func missingIpv6Check(ipv4Answered: Bool, pathSupportsIPv6: Bool?) -> ExitCheck {
     if ipv4Answered && pathSupportsIPv6 == false {
-        return ExitCheck(state: .none, message: "macOS reports no IPv6 on the current network path. Only an IPv4 echo answered.")
+        return ExitCheck(state: .none, message: "This network gives your Mac no IPv6 connection, so nothing can leave over IPv6.")
     }
     if ipv4Answered {
-        return ExitCheck(state: .unknown, message: "Only IPv4 answered. IPv6 leak protection could not be verified.", reason: "IPv6 unverified")
+        return ExitCheck(state: .unknown, message: "Your Mac has an IPv6 route, but no IPv6 test site answered, so Whereabouts can't tell where IPv6 traffic exits. A VPN that blocks IPv6 looks like this.", reason: "Unverified")
     }
     return unansweredExitCheck("IPv6")
 }
@@ -245,6 +245,19 @@ extension Monitor {
 
         if tunnel {
             return DnsCheck(state: .ok, resolvers: resolvers, message: "DNS queries go through your VPN tunnel (\(list) via \(iface ?? "tunnel")).")
+        }
+        // A VPN that captures traffic with routes leaves the resolvers on the Wi-Fi service, so the
+        // settings say en0 while the routing table sends every query into the tunnel.
+        var routed: [String] = []
+        for i in resolvers.indices {
+            let address = resolvers[i].address
+            guard let route = try? await run("/sbin/route", ["-n", "get"] + (address.contains(":") ? ["-inet6"] : []) + [address], timeout: 3),
+                  let via = routeInterface(route), isTunnelInterface(via) else { break }
+            resolvers[i].iface = via
+            routed.append(via)
+        }
+        if routed.count == resolvers.count, let via = routed.first {
+            return DnsCheck(state: .ok, resolvers: resolvers, message: "DNS goes to \(list), which your Mac routes into the VPN tunnel (\(via)).")
         }
         // The settings only hint; a lookup that reports where it left from settles it. Leaving through
         // the VPN's own provider means DNS rides the tunnel, e.g. a VPN on the router that intercepts it.
