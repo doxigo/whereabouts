@@ -9,6 +9,13 @@ import Foundation
         if !ok { failures += 1; print("FAIL line \(line): \(what)") }
     }
 
+    let pointerToggle = InlineDisclosureStyle.toggleTransaction(reduceMotion: false, event: .leftMouseUp)
+    let reducedToggle = InlineDisclosureStyle.toggleTransaction(reduceMotion: true, event: .leftMouseUp)
+    let keyboardToggle = InlineDisclosureStyle.toggleTransaction(reduceMotion: false, event: .keyDown)
+    check(pointerToggle.animation != nil && !pointerToggle.disablesAnimations, "click animates the disclosure")
+    check(reducedToggle.animation == nil && reducedToggle.disablesAnimations, "Reduce Motion opens the disclosure immediately")
+    check(keyboardToggle.animation == nil && keyboardToggle.disablesAnimations, "keyboard opens the disclosure immediately")
+
     // Domains
     check(normalizeDomain("https://www.Example.com/en?x=1") == "example.com", "normalizeDomain URL")
     check(normalizeDomain("github.com:443") == "github.com", "normalizeDomain port")

@@ -66,6 +66,7 @@ extension Monitor {
 struct ProtectionTimelineSettings: View {
     @Environment(Monitor.self) private var m
     @State private var showing = false
+    @State private var confirmingClear = false
 
     var body: some View {
         Section {
@@ -73,13 +74,26 @@ struct ProtectionTimelineSettings: View {
                 Text("Record protection timeline")
                 Text("Keep route changes, location checks, rule results and firewall actions on this Mac.")
             }
-            HStack {
-                Button("View Timeline...") { showing = true }.disabled(m.timeline.isEmpty)
-                Spacer()
-                Button("Clear Timeline", role: .destructive) { m.clearTimeline() }.disabled(m.timeline.isEmpty)
+            if m.timeline.isEmpty {
+                Text(m.settings.protectionTimeline ? "Waiting for the first event." : "No events recorded.")
+                    .foregroundStyle(.secondary)
+            } else {
+                LabeledContent {
+                    Button("View Events…") { showing = true }
+                    Button("Clear…") { confirmingClear = true }
+                        .accessibilityLabel("Clear recorded events")
+                } label: {
+                    Text("\(m.timeline.count) recorded \(m.timeline.count == 1 ? "event" : "events")")
+                }
             }
         } header: { Text("Protection timeline") }
-        footer: { Footer("Keeps the latest 500 events, including IP addresses and checked site domains. Turning this off stops recording; Clear Timeline deletes the saved events.") }
+        footer: { Footer("The latest 500 events stay on this Mac, including IP addresses and checked domains. Turning recording off keeps the saved events.") }
+        .alert("Clear all recorded events?", isPresented: $confirmingClear) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear Events", role: .destructive) { m.clearTimeline() }
+        } message: {
+            Text("This permanently deletes the saved protection timeline.")
+        }
         .sheet(isPresented: $showing) {
             ProtectionTimelineView()
         }

@@ -1,6 +1,11 @@
 import Foundation
+import AppFilterPolicy
 
 @MainActor func protectionFeatureTests(_ check: (Bool, String) -> Void) async {
+    check(customIntervalSeconds(" 10 ") == 10 && customIntervalSeconds("86400") == 86_400,
+          "custom check intervals accept both limits and pasted whitespace")
+    check(["", "9", "86401", "1.5", "99999999999999999999"].allSatisfy { customIntervalSeconds($0) == nil },
+          "incomplete or out-of-range check intervals cannot overwrite the saved value")
     check(runtimeReportFailed("PASS: baseline\rFAIL: engage\n"), "live test failures survive AppleScript carriage-return output")
     check(!runtimeReportFailed("PASS: blocked\nSKIP: no baseline"), "live test skips are separate from failures")
     let defaults = (try? JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))) ?? AppSettings()
@@ -13,7 +18,124 @@ import Foundation
     check(!followsConnectionZone(location: Location(isVpn: false), vpnName: nil), "an explicitly direct connection can restore home")
     check(followsConnectionZone(location: Location(isVpn: false), vpnName: "Tunnel"), "local VPN evidence overrides a provider flag")
 
+    if Bundle.main.bundleURL.pathExtension == "app" {
+        let host = Bundle.main
+        let provider = AppFilter.embeddedProvider(in: host)
+        check(provider != nil, "the app carries an executable copy of its own network filter")
+        let versions = ["CFBundleVersion", "CFBundleShortVersionString"]
+        check(versions.allSatisfy { key in
+            guard let value = host.object(forInfoDictionaryKey: key) as? String else { return false }
+            return provider?.object(forInfoDictionaryKey: key) as? String == value
+        }, "the bundled filter has the host release and build versions")
+        let config = provider?.object(forInfoDictionaryKey: "NetworkExtension") as? [String: Any]
+        let classes = config?["NEProviderClasses"] as? [String: String]
+        check(classes?["com.apple.networkextension.filter-data"] == "WAFilterDataProvider",
+              "the standalone bundle registers its socket filter provider")
+        let hostProfile = host.bundleURL.appending(path: "Contents/embedded.provisionprofile")
+        let filterProfile = provider?.bundleURL.appending(path: "Contents/embedded.provisionprofile")
+        let provisioned = FileManager.default.fileExists(atPath: hostProfile.path)
+        check(provisioned == (filterProfile.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+              && provisioned == (AppFilter.signingTeam != nil)
+              && config?["NEMachServiceName"] as? String == AppFilter.signingTeam.map(AppFilter.service),
+              "activation requires a provisioned build with a matching signed Mach service")
+    }
+
     let profile = ConnectionProfile(name: "Norway", locations: [SiteLocation(countryCode: "NO", country: "Norway", city: "Sandefjord")], asns: [64500])
+    let savedApps = Monitor(settings: defaults, history: [], testing: true)
+    savedApps.geo.kind = .safe
+    check(savedApps.connectionBadge.label == "No location rules", "an unchecked location never appears allowed in Status")
+    savedApps.leak.ipv6.state = .leak
+    check(savedApps.connectionBadge.label == "Leak detected", "a leak overrides an allowed location in Status")
+    savedApps.site.state = .mismatch
+    check(savedApps.connectionBadge.label == "Website location mismatch", "a website mismatch outranks a leak in Status")
+    savedApps.kill.active = true
+    check(savedApps.connectionBadge.label == "Internet blocked", "the active firewall takes priority over location and site verdicts")
+    await savedApps.setSensitiveApps(["test.B", AppFilter.hostID, "test.A", "", "test.B"], enabled: false)
+    check(savedApps.selectedSensitiveApps == ["test.A", "test.B"], "app selection works before filter setup and excludes the monitoring app")
+    await savedApps.setSensitiveApps(["test.B"], enabled: false)
+    let savedList = try? JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(savedApps.settings))
+    check(defaults.sensitiveAppIDs.isEmpty && savedList?.sensitiveAppIDs == ["test.B"], "app selection removal and persistence work with legacy settings")
+    check(normalizedAppIP(" 192.0.2.1 ") == "192.0.2.1" && normalizedAppIP(" ") == "", "the app IP field accepts a pasted address or clearing the rule")
+    check(["192.0.2", "256.0.0.1", "::1", "192.0.2.1%en0", "192.0.2.1\0extra"].allSatisfy { normalizedAppIP($0) == nil },
+          "incomplete, out-of-range and non-IPv4 entries cannot replace the saved rule")
+    var appRules = AppSettings()
+    check(!permitsSensitiveApps(.safe, location: exit, settings: appRules), "sensitive apps wait for at least one configured rule")
+    appRules.sensitiveAppIP = "192.0.2.1"
+    check(permitsSensitiveApps(.safe, location: exit, settings: appRules), "the required public IPv4 can be the only app rule")
+    for kind in [GeoKind.violation, .checking, .unknown, .offline] {
+        check(!permitsSensitiveApps(kind, location: exit, settings: appRules), "a matching IP cannot override \(kind)")
+    }
+    appRules.sensitiveAppIP = "192.0.2.10"
+    check(!permitsSensitiveApps(.safe, location: exit, settings: appRules), "a similar public IP cannot pass an exact pin")
+    appRules.sensitiveAppIP = ""
+    appRules.ispMode = .allowlist
+    appRules.expectedIsps = ["Expected provider"]
+    check(!permitsSensitiveApps(evaluateLocation(exit, appRules).kind, location: exit, settings: appRules),
+          "missing provider evidence cannot grant selected apps access")
+    appRules.ispMode = .off
+    appRules.countries = ["IR"]
+    check(permitsSensitiveApps(evaluateLocation(exit, appRules).kind, location: exit, settings: appRules),
+          "app-only mode permits an allowed connection with the Mac-wide switch off")
+    appRules.countries = ["NO"]
+    check(!permitsSensitiveApps(evaluateLocation(exit, appRules).kind, location: exit, settings: appRules),
+          "a banned country blocks sensitive apps with the Mac-wide switch off")
+
+    appRules.countries = ["IR"]
+    let appMonitor = Monitor(settings: appRules, history: [], testing: true)
+    appMonitor.lookup = { (exit, .ipWho) }
+    await appMonitor.checkGeo()
+    check(appMonitor.sensitiveApps.checkedAt != nil, "a safe lookup grants app access without a PF helper")
+    appMonitor.lookup = { nil }
+    await appMonitor.checkGeo()
+    check(appMonitor.geo.kind == .safe && appMonitor.sensitiveApps.checkedAt == nil,
+          "one missed lookup revokes app access even while the menu retains the previous location")
+    appMonitor.lookup = { (exit, .ipWho) }
+    await appMonitor.checkGeo()
+    appMonitor.markChecking()
+    check(appMonitor.sensitiveApps.checkedAt == nil, "a route change immediately withdraws the app approval")
+    await appMonitor.checkGeo()
+    appMonitor.update { $0.sensitiveAppIP = "192.0.2.2" }
+    check(appMonitor.sensitiveApps.checkedAt == nil, "editing the IP pin invalidates the last approval")
+    await appMonitor.checkGeo()
+    check(appMonitor.sensitiveApps.checkedAt == nil && !appMonitor.kill.active, "a wrong IP leaves only app protection closed")
+
+    var lease = AppFilterLease()
+    let now = DispatchTime.now()
+    check(!lease.permits(at: now), "a new filter starts closed")
+    lease.verify(checkedUptime: now.uptimeNanoseconds, expiresUptime: (now + 60).uptimeNanoseconds, now: now)
+    check(lease.deadline == now + 15 && lease.permits(at: now) && !lease.permits(at: now + 15),
+          "the provider owns the monotonic deadline even if the host asks for a longer lease")
+    let routeChange = now + 1
+    lease.invalidate(at: routeChange)
+    lease.verify(checkedUptime: now.uptimeNanoseconds, expiresUptime: (now + 60).uptimeNanoseconds, now: routeChange)
+    check(!lease.permits(at: routeChange), "a delayed pre-transition approval cannot reopen a socket")
+    let fresh = now + 2
+    lease.verify(checkedUptime: fresh.uptimeNanoseconds, expiresUptime: (fresh + 3).uptimeNanoseconds, now: fresh)
+    check(lease.deadline == fresh + 3 && lease.permits(at: fresh) && !lease.permits(at: fresh + 3),
+          "fresh evidence recovers only until its deadline")
+    lease.revoke()
+    check(!lease.permits(at: fresh), "monitor disconnect revokes a live approval")
+    lease.verify(checkedUptime: (fresh + 1).uptimeNanoseconds, expiresUptime: (fresh + 3).uptimeNanoseconds, now: fresh)
+    check(lease.deadline == nil, "a future observation cannot arm the filter")
+    lease.verify(checkedUptime: fresh.uptimeNanoseconds, expiresUptime: (fresh + 3).uptimeNanoseconds, now: fresh + 4)
+    check(lease.deadline == nil, "a delayed heartbeat cannot renew an already expired approval")
+    if let id = Bundle.main.bundleIdentifier, Bundle.main.bundleURL.pathExtension == "app" {
+        var token = audit_token_t()
+        var count = mach_msg_type_number_t(MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &token) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
+            }
+        }
+        let data = withUnsafeBytes(of: token) { Data($0) }
+        let identity = AppFilterIdentity()
+        check(result == KERN_SUCCESS && identity.bundleIDs(for: data, owner: getuid()).contains(id), "a real process audit token identifies its app")
+        check(!identity.bundleIDs(for: data, owner: getuid()).contains(id + ".unlisted")
+              && !identity.bundleIDs(for: data, owner: getuid() + 1).contains(id), "an unlisted app and another user's process bypass the filter")
+        let nested = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/Helper.app/Contents/MacOS/Helper")
+        check(AppFilterIdentity.enclosingApps(nested).contains(id), "nested helper executables inherit their containing app")
+    }
+
     var settings = AppSettings()
     settings.connectionProfiles = [profile]
     settings.activeProfileID = profile.id
@@ -141,6 +263,9 @@ import Foundation
     var changed = duplicate; changed.ts -= 1_000; changed.ip = "192.0.2.2"
     let grouped = activityGroups([first, duplicate, changed], calendar: calendar)
     check(grouped.count == 2 && grouped[0].entries.count == 2, "activity groups only consecutive identical connection details")
+    check(grouped[0].isExpanded(in: [duplicate.id]) && !grouped[1].isExpanded(in: [duplicate.id]), "a newer matching event keeps only its original activity group open")
+    check(grouped[0].id == duplicate.id, "prepending a matching event keeps the activity row in place")
+    check(activityGroups([first], calendar: calendar)[0].isExpanded(in: [grouped[0].latest.id]), "dropping the oldest event preserves the open group's current anchor")
     check(grouped.flatMap(\.entries).map(\.id) == [first, duplicate, changed].map(\.id), "activity grouping preserves every entry and its order")
     for field in ["status", "provider", "day", "vpn"] {
         var different = duplicate

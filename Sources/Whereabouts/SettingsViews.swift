@@ -1,30 +1,57 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor private func pickApplications() -> [String] {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.application]
+    panel.allowsMultipleSelection = true
+    panel.directoryURL = URL(fileURLWithPath: "/Applications")
+    panel.prompt = "Add"
+    guard panel.runModal() == .OK else { return [] }
+    return panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter { $0 != Bundle.main.bundleIdentifier }
+}
+
 // MARK: - General
+
+func customIntervalSeconds(_ text: String) -> Int? {
+    guard let value = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)), (10...86_400).contains(value) else { return nil }
+    return value
+}
 
 struct GeneralSettings: View {
     @Environment(Monitor.self) private var m
     @AppStorage("theme") private var theme = "system"
     @State private var customInterval = false
+    @State private var draftSeconds = ""
 
     private static let presets = [(30_000, "Every 30 seconds"), (60_000, "Every minute"), (300_000, "Every 5 minutes"), (900_000, "Every 15 minutes")]
 
     var body: some View {
         Form {
-            Section("Monitoring") {
-                Picker("Check interval", selection: intervalSelection) {
+            Section("Location checks") {
+                Picker("Check my connection", selection: intervalSelection) {
                     ForEach(Self.presets, id: \.0) { Text($0.1).tag($0.0) }
                     Divider()
                     Text("Custom…").tag(0)
                 }
                 if customInterval || !Self.presets.contains(where: { $0.0 == m.settings.intervalMs }) {
-                    LabeledContent("Every") {
+                    LabeledContent {
                         HStack {
-                            TextField("Seconds", value: seconds, format: .number)
-                                .textFieldStyle(.roundedBorder).frame(width: 70).multilineTextAlignment(.trailing)
-                            Stepper("", value: seconds, in: 10...86_400, step: 5).labelsHidden()
+                            TextField("Interval in seconds", text: $draftSeconds)
+                                .labelsHidden().frame(width: 76).multilineTextAlignment(.trailing)
+                                .onSubmit(applyInterval)
+                            Stepper("Adjust interval", value: seconds, in: 10...86_400, step: 5).labelsHidden()
                             Text("seconds")
+                            if draftSeconds != String(m.settings.intervalMs / 1000) {
+                                Button("Apply", action: applyInterval).disabled(validSeconds == nil)
+                            }
+                        }
+                    } label: {
+                        Text("Custom interval")
+                        if validSeconds == nil {
+                            Text("Enter a whole number from 10 to 86,400.").foregroundStyle(Tone.error.textColor)
+                        } else {
+                            Text("10 to 86,400 seconds")
                         }
                     }
                 }
@@ -34,27 +61,37 @@ struct GeneralSettings: View {
                 }
             }
 
-            Section("Alerts") {
-                Toggle(isOn: m.binding(\.alerts.menuBarColor)) { Text("Menu bar color"); Text("Tint the menu bar icon by status.") }
-                Toggle(isOn: m.binding(\.alerts.notifications)) { Text("Notifications"); Text("Show a banner when something changes.") }
-                Toggle(isOn: m.binding(\.alerts.sound)) { Text("Sound"); Text("Play a sound when your location is wrong or leaking.") }
-                Toggle(isOn: m.binding(\.alerts.edgeLine)) { Text("Screen-edge line"); Text("Show a red line along the top of every screen while your location isn't allowed.") }
-            }
-
-            Section("Appearance") {
-                Picker("Menu bar shows", selection: m.binding(\.menuBarDisplay)) {
+            Section("Menu bar and appearance") {
+                Picker("Location label", selection: m.binding(\.menuBarDisplay)) {
                     ForEach(MenuBarDisplay.allCases, id: \.self) { Text($0.label).tag($0) }
                 }
+                Toggle("Color the icon by connection status", isOn: m.binding(\.alerts.menuBarColor))
                 Picker("Theme", selection: $theme) {
-                    Text("Auto").tag("system")
+                    Text("System").tag("system")
                     Text("Light").tag("light")
                     Text("Dark").tag("dark")
                 }
                 .pickerStyle(.segmented)
                 .onChange(of: theme) { (NSApp.delegate as? AppDelegate)?.applyTheme(theme) }
             }
+
+            Section("Alerts") {
+                Toggle("Show notification banners", isOn: m.binding(\.alerts.notifications))
+                Toggle("Play a sound for violations and leaks", isOn: m.binding(\.alerts.sound))
+                Toggle("Mark each screen with a red line for location violations", isOn: m.binding(\.alerts.edgeLine))
+            }
         }
         .formStyle(.grouped)
+        .onChange(of: m.settings.intervalMs, initial: true) { draftSeconds = String(m.settings.intervalMs / 1000) }
+    }
+
+    private var validSeconds: Int? {
+        customIntervalSeconds(draftSeconds)
+    }
+
+    private func applyInterval() {
+        guard let value = validSeconds else { return }
+        seconds.wrappedValue = value
     }
 
     private var intervalSelection: Binding<Int> {
@@ -62,13 +99,18 @@ struct GeneralSettings: View {
             get: { customInterval || !Self.presets.contains(where: { $0.0 == m.settings.intervalMs }) ? 0 : m.settings.intervalMs },
             set: { value in
                 customInterval = value == 0
-                if value != 0 { m.update { $0.intervalMs = value } }
+                if value != 0 {
+                    draftSeconds = String(value / 1000)
+                    m.update { $0.intervalMs = value }
+                }
             })
     }
 
     private var seconds: Binding<Int> {
-        // Clamped before multiplying: a typed 16-digit number would overflow and crash.
-        Binding(get: { m.settings.intervalMs / 1000 }, set: { v in m.update { $0.intervalMs = min(86_400, max(10, v)) * 1000 } })
+        Binding(get: { m.settings.intervalMs / 1000 }, set: { value in
+            draftSeconds = String(value)
+            m.update { $0.intervalMs = value * 1000 }
+        })
     }
 }
 
@@ -80,57 +122,54 @@ struct LocationSettings: View {
     var body: some View {
         let allowlist = m.settings.ruleMode == .allowlist
         Form {
-            ConnectionProfileSettings()
             Section {
-                Picker("Mode", selection: m.binding(\.ruleMode)) {
-                    Text("Blocklist").tag(RuleMode.blocklist)
-                    Text("Allowlist").tag(RuleMode.allowlist)
+                Picker("Treat listed countries as", selection: m.binding(\.ruleMode)) {
+                    Text("Blocked").tag(RuleMode.blocklist)
+                    Text("Allowed").tag(RuleMode.allowlist)
                 }
                 .pickerStyle(.segmented)
-            } header: {
-                Text("Detection rule")
-            } footer: {
-                Footer(allowlist ? "You'll be alerted whenever your IP is outside these countries."
-                               : "You'll be alerted whenever your IP is inside one of these countries.")
-            }
-
-            Section(allowlist ? "Allowed countries" : "Blocked countries") {
                 ForEach(m.settings.countries, id: \.self) { code in
-                    RemovableRow(onRemove: { m.update { $0.countries.removeAll { $0 == code } } }) {
+                    RemovableRow(name: Countries.name(code) ?? code, onRemove: { m.update { $0.countries.removeAll { $0 == code } } }) {
                         Text(Countries.flag(code))
                         Text(Countries.name(code) ?? code)
                     }
                 }
                 CountryPicker(exclude: Set(m.settings.countries)) { code in m.update { $0.countries.append(code) } }
                 if let code = m.geo.location?.countryCode, !m.settings.countries.contains(code) {
-                    Button("Add current: \(Countries.flag(code)) \(Countries.name(code) ?? code)") { m.update { $0.countries.append(code) } }
+                    Button("Add Current Country (\(Countries.name(code) ?? code))") { m.update { $0.countries.append(code) } }
                 }
+            } header: {
+                Text("Country rules")
+            } footer: {
+                Footer(m.settings.countries.isEmpty ? "Add a country to start checking this rule."
+                       : allowlist ? "A connection outside these countries triggers a violation." : "A connection in any listed country triggers a violation.")
             }
 
             Section {
-                Picker("Provider rule", selection: m.binding(\.ispMode)) {
-                    Text("Off").tag(IspMode.off)
-                    Text("Allowlist").tag(IspMode.allowlist)
+                Toggle(isOn: Binding(get: { m.settings.ispMode == .allowlist }, set: { on in m.update { $0.ispMode = on ? .allowlist : .off } })) {
+                    Text("Require a listed provider")
+                    Text(m.settings.expectedIsps.isEmpty ? "Add a provider below to start checking." : "The connection must match one of the names below when this is on.")
                 }
-                .pickerStyle(.segmented)
                 ForEach(m.settings.expectedIsps, id: \.self) { name in
-                    RemovableRow(onRemove: { m.update { $0.expectedIsps.removeAll { $0 == name } } }) { Text(name) }
+                    RemovableRow(name: name, onRemove: { m.update { $0.expectedIsps.removeAll { $0 == name } } }) { Text(name) }
                 }
-                AddField(placeholder: "Provider name, e.g. Mullvad") { name in m.update { $0.expectedIsps.append(name) } }
+                AddField(label: "Provider name", placeholder: "e.g. Mullvad") { name in m.update { $0.expectedIsps.append(name) } }
                 // Provider names are awkward to type, so offer the live one.
                 if let isp = m.geo.location?.isp,
                    !m.settings.expectedIsps.contains(where: { $0.caseInsensitiveCompare(isp) == .orderedSame }) {
-                    Button("Use current: \(isp)") { m.update { $0.expectedIsps.append(isp) } }
+                    Button("Add Current Provider (\(isp))") { m.update { $0.expectedIsps.append(isp) } }
                 }
                 Toggle(isOn: m.binding(\.alertOnIspChange)) {
                     Text("Alert on provider change")
                     Text("Notify when the ISP changes, even inside an allowed country.")
                 }
             } header: {
-                Text("Expected providers")
+                Text("Internet providers")
             } footer: {
-                Footer("The country can be right while the connection isn't — a dropped VPN often reconnects through a local ISP in the same country. Names match loosely, so “Mullvad” covers “Mullvad VPN AB”.")
+                Footer("A partial name works. For example, Mullvad also matches Mullvad VPN AB.")
             }
+
+            ConnectionProfileSettings()
         }
         .formStyle(.grouped)
     }
@@ -146,8 +185,9 @@ struct TimeZoneSettings: View {
     var body: some View {
         Form {
             timeZone
-            homeTimeApps
+            home
             clock
+            homeTimeApps
             warningsSection
         }
         .formStyle(.grouped)
@@ -161,16 +201,14 @@ struct TimeZoneSettings: View {
     private var timeZone: some View {
         Section {
             Toggle(isOn: Binding(get: { m.settings.matchTimeZone }, set: { v in Task { await m.setMatchTimeZone(v) } })) {
-                Text("Match my Mac's time zone and region to my connection")
-                Text("Uses your IP location's time zone and region, including when VPN detection is unavailable. A confirmed non-VPN connection uses your home settings. The menu bar clock keeps your home time.")
+                Text("Match time zone and region to my connection")
+                Text("Use the time zone and region of your public IP. A confirmed direct connection restores your home settings.")
             }
             // Fighting Location Services would flip the zone back and forth.
             .disabled(automaticZone && !m.settings.matchTimeZone)
             Toggle(isOn: m.binding(\.followAlibi)) {
                 Text("Follow Alibi's location")
-                // Off by default and best left off: it puts the Mac somewhere the IP isn't.
-                Text("\(Image(systemName: "exclamationmark.triangle.fill")) Not recommended.").foregroundStyle(Tone.warning.textColor)
-                    + Text(" Uses the time zone and region of Alibi's place for all sites instead of your connection's, so your Mac no longer matches your IP address.")
+                Text(m.settings.matchTimeZone ? "Use the extension's location across the Mac, even when it differs from your public IP." : "Turn on time zone matching to use the browser extension's location.")
             }
             .disabled(!m.settings.matchTimeZone)
             if automaticZone {
@@ -180,9 +218,26 @@ struct TimeZoneSettings: View {
                     }
                 } label: {
                     Label("Automatic time zone is on", systemImage: "exclamationmark.triangle.fill").foregroundStyle(Tone.warning.textColor)
-                    Text("Turn off “Set time zone automatically using your current location” in General › Date & Time, or macOS will keep switching it back.")
+                    Text("Turn off automatic time zone in Date & Time to let Whereabouts manage it.")
                 }
             }
+            LabeledContent("Current Mac time zone", value: zoneName(m.systemTimeZone))
+            if let zone = m.alibiPlace?.zone {
+                LabeledContent("Alibi's location", value: zoneName(zone))
+            }
+            if let error = m.timeZoneError {
+                Label(error, systemImage: "exclamationmark.octagon.fill").foregroundStyle(Tone.error.textColor)
+            }
+            DisclosureGroup("What changes on my Mac?") {
+                Text("Calendar, reminders, alarms and scheduled tasks use the Mac's local time. Calendar has its own Time Zone Override. The region changes date, number and currency formats. Open browser tabs may need a reload.")
+            }
+        } header: {
+            Text("Connection time zone")
+        }
+    }
+
+    private var home: some View {
+        Section("Home settings") {
             LabeledContent("Home time zone") {
                 SearchPicker(title: zoneName(m.settings.homeTimeZone ?? m.systemTimeZone), prompt: "Search time zones",
                              items: TimeZone.knownTimeZoneIdentifiers.map { ($0, zoneName($0), "") }) { zone in
@@ -195,50 +250,31 @@ struct TimeZoneSettings: View {
                     m.update { $0.homeRegion = code }
                 }
             }
-            LabeledContent("Mac is set to", value: zoneName(m.systemTimeZone))
-            if let zone = m.alibiPlace?.zone {
-                LabeledContent("Alibi's location", value: zoneName(zone))
-            }
-            if let error = m.timeZoneError {
-                Label(error, systemImage: "exclamationmark.octagon.fill").foregroundStyle(Tone.error.textColor)
-            }
-        } header: {
-            Text("Time zone and region")
-        } footer: {
-            Footer("While the Mac is on another zone, Calendar shows events in it unless you turn on Time Zone Override in Calendar settings. Reminders, alarms and scheduled jobs follow the new local time, Finder, Messages and logs show it too, and open browser tabs may need a reload. The region also sets date, number and currency formats; your language stays.")
         }
     }
 
     private var homeTimeApps: some View {
-        // The button heads the list: after a ForEach, the Form moves it out beside the footer.
         Section {
             LabeledContent {
-                Button("Add App…", action: addHomeTimeApps)
+                Button("Add Apps…", systemImage: "plus", action: addHomeTimeApps)
             } label: {
-                Text("Apps on home time")
-                Text("These apps keep your home time zone wherever the Mac is, so a chat or calendar shows your own hours.")
+                Text("Keep selected apps on home time")
+                Text(m.settings.matchTimeZone ? "An app that opens in another time zone will quit and reopen on home time." : "Turn on connection time zone matching to apply this list.")
             }
             ForEach(m.settings.homeTimeApps, id: \.self) { id in
                 let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
-                RemovableRow(onRemove: { m.update { $0.homeTimeApps.removeAll { $0 == id } } }) {
+                RemovableRow(name: url?.deletingPathExtension().lastPathComponent ?? id, onRemove: { m.update { $0.homeTimeApps.removeAll { $0 == id } } }) {
                     if let url { Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 16, height: 16) }
                     Text(url?.deletingPathExtension().lastPathComponent ?? id)
                 }
             }
-        } footer: {
-            Footer("An app on the list that opens on another zone is quit and opened again on home time, which takes a moment. Works while Match my Mac's time zone and region is on.")
+        } header: {
+            Text("App exceptions")
         }
-        .disabled(!m.settings.matchTimeZone)
     }
 
     private func addHomeTimeApps() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.application]
-        panel.allowsMultipleSelection = true
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.prompt = "Add"
-        guard panel.runModal() == .OK else { return }
-        let ids = panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter { $0 != Bundle.main.bundleIdentifier }
+        let ids = pickApplications()
         m.update { $0.homeTimeApps += ids }
     }
 
@@ -254,7 +290,7 @@ struct TimeZoneSettings: View {
                 Task { await SystemClock.setShrunk(on); systemClockShrunk = SystemClock.isShrunk }
             })) {
                 Text("Shrink the system clock")
-                Text("No app can remove the macOS clock, so this switches it to the small analog face with no date. It changes Control Center › Clock Options and briefly redraws the menu bar. Turn it off to restore your options.")
+                Text("Switch the macOS clock to a small analog face without a date. Turning this off restores your clock options.")
             }
         }
     }
@@ -276,7 +312,7 @@ struct TimeZoneSettings: View {
         } header: {
             Text("Consistency warnings")
         } footer: {
-            Footer("Sites can compare what your Mac reports with where your connection appears to be, and a mismatch can give a VPN away. Warnings show in the menu bar menu, with a notification when one first appears.")
+            Footer("Warnings appear in the menu bar. You'll get a notification when a new mismatch appears if notifications are on.")
         }
     }
 }
@@ -298,11 +334,11 @@ struct SiteSettings: View {
         Form {
             Section {
                 Toggle(isOn: m.binding(\.browserWatch)) {
-                    Text("Monitor active browser tab")
-                    Text("Read the frontmost browser's tab to enforce these rules.")
+                    Text("Check the active browser tab")
+                    Text("Compare the current website with the locations allowed by its rule.")
                 }
-            } footer: {
-                Footer("Require specific IP locations per website — the rule is satisfied if your IP is in any one of them. For example, your bank only from your home country, or a shop only from one of two cities.")
+            } header: {
+                Text("Website monitoring")
             }
 
             Section {
@@ -311,20 +347,23 @@ struct SiteSettings: View {
                         HStack {
                             Text(rule.domain).bold()
                             Spacer()
-                            Button { draft = RuleDraft(rule: rule, original: rule.domain) } label: { Image(systemName: "pencil") }
-                                .buttonStyle(.borderless).help("Edit this rule")
-                            Button { m.update { $0.siteRules.removeAll { $0.domain == rule.domain } } } label: { Image(systemName: "trash") }
-                                .buttonStyle(.borderless).help("Delete this rule")
+                            Button("Edit…") { draft = RuleDraft(rule: rule, original: rule.domain) }
+                                .accessibilityLabel("Edit rule for \(rule.domain)")
+                            Button("Remove") { m.update { $0.siteRules.removeAll { $0.domain == rule.domain } } }
+                                .accessibilityLabel("Remove rule for \(rule.domain)")
                         }
-                        Text(rule.locations.map { "\(Countries.flag($0.countryCode)) \($0.label)" }.joined(separator: "   "))
-                            .foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text("Allowed from").foregroundStyle(.secondary)
+                            RuleLocations(rule: rule)
+                        }
+                        .accessibilityElement(children: .combine)
                         if let parent = matchRule(rule.domain, m.settings.siteRules.filter { $0.domain != rule.domain }) {
                             Text("Overrides \(parent.domain) for this domain and its subdomains.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         HStack(spacing: 16) {
-                            Toggle("Edge line", isOn: ruleBinding(rule.domain, \.edgeLine)).help("Show the red screen-edge line on mismatch")
-                            Toggle("Cut network", isOn: ruleBinding(rule.domain, \.killSwitch))
+                            Toggle("Show red screen edge", isOn: ruleBinding(rule.domain, \.edgeLine)).help("Show the red screen-edge line on mismatch")
+                            Toggle("Block Mac internet", isOn: ruleBinding(rule.domain, \.killSwitch))
                                 .disabled(!m.settings.killSwitch)
                                 .help("Cut the network on mismatch")
                         }
@@ -333,26 +372,35 @@ struct SiteSettings: View {
                     }
                     .padding(.vertical, 2)
                 }
-                Button("Add Rule…") { draft = RuleDraft(rule: SiteRule(domain: "", locations: [])) }
+                HStack {
+                    Button("Add Rule…", systemImage: "plus") { draft = RuleDraft(rule: SiteRule(domain: "", locations: [])) }
+                    if m.settings.siteRules.isEmpty {
+                        Text("Choose a website and where you can access it.").foregroundStyle(.secondary)
+                    }
+                }
             } header: {
-                Text("Rules")
+                Text("Website rules")
             } footer: {
                 if !m.settings.killSwitch && !m.settings.siteRules.isEmpty {
-                    Footer("Cut network needs the kill switch, which is off. Turn it on in Protection.")
+                    HStack {
+                        Text("Blocking requires the Mac-wide kill switch.")
+                        Button("Open Protection") { (NSApp.delegate as? AppDelegate)?.showSettingsTab("Protection") }
+                            .buttonStyle(.link)
+                    }
                 }
             }
 
             Section {
-                AddField(placeholder: "e.g. github.com") { host in
+                AddField(label: "Host to check", placeholder: "e.g. github.com") { host in
                     m.update { s in if !s.domains.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame }) { s.domains.append(host) } }
                 }
                 ForEach(m.settings.domains, id: \.self) { host in
-                    RemovableRow(onRemove: { m.update { $0.domains.removeAll { $0 == host } } }) { Text(host) }
+                    RemovableRow(name: host, onRemove: { m.update { $0.domains.removeAll { $0 == host } } }) { Text(host) }
                 }
             } header: {
-                Text("Reachability")
+                Text("Host reachability")
             } footer: {
-                Footer("Check whether these hosts are reachable or blocked. Results show in the status window.")
+                Footer("These checks run separately from website rules. See the results in the status window.")
             }
         }
         .formStyle(.grouped)
@@ -401,6 +449,8 @@ private struct SiteRuleEditor: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            Text(isNew ? "New website rule" : "Edit website rule").font(.headline)
+                .frame(maxWidth: .infinity, alignment: .leading).padding()
             Form {
                 Section {
                     TextField("Website", text: $rule.domain, prompt: Text("example.com"))
@@ -410,7 +460,7 @@ private struct SiteRuleEditor: View {
                 }
                 Section("Allowed locations") {
                     ForEach(rule.locations, id: \.key) { location in
-                        RemovableRow(onRemove: { rule.locations.removeAll { $0.key == location.key } }) {
+                        RemovableRow(name: location.label, onRemove: { rule.locations.removeAll { $0.key == location.key } }) {
                             Text(Countries.flag(location.countryCode))
                             Text(location.label)
                         }
@@ -433,13 +483,18 @@ private struct SiteRuleEditor: View {
                 Section {
                     Toggle("Red screen-edge line on mismatch", isOn: $rule.edgeLine)
                     Toggle("Cut the network on mismatch", isOn: $rule.killSwitch).disabled(!m.settings.killSwitch)
+                } header: {
+                    Text("When the location is wrong")
                 } footer: {
-                    if !m.settings.killSwitch { Footer("Cutting the network needs the kill switch, which is off. Turn it on in Protection.") }
+                    if !m.settings.killSwitch { Footer("To block internet access, turn on the Mac-wide kill switch in Protection.") }
                 }
             }
             .formStyle(.grouped)
 
             HStack {
+                if normalizeDomain(rule.domain) == nil || locations.isEmpty {
+                    Text("Enter a website and choose a country.").font(.callout).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(isNew ? "Add Rule" : "Save") {
@@ -452,7 +507,7 @@ private struct SiteRuleEditor: View {
             }
             .padding()
         }
-        .frame(width: 480, height: 460)
+        .frame(width: 540, height: 490)
     }
 }
 
@@ -467,33 +522,23 @@ struct ProtectionSettings: View {
         Form {
             Section {
                 Toggle(isOn: Binding(get: { m.settings.killSwitch }, set: { v in Task { await m.setKillSwitch(v) } })) {
-                    Text("Enable kill switch")
-                    Text("Asks for your admin password once to set up, then triggers automatically with no prompts.")
-                }
-                Toggle(isOn: m.binding(\.confirmViolations)) {
-                    Text("Confirm before blocking")
-                    Text("Require a second provider, or the next check, to agree before traffic is cut.")
-                }
-                Toggle(isOn: m.binding(\.holdOnWake)) {
-                    Text("Hold the network during sleep")
-                    Text("Apps reconnect the moment the Mac wakes, often before the VPN does. While it sleeps, only your VPN and Whereabouts' own checks get through, until the first check after waking finds your location allowed.")
-                }
-                .disabled(!m.settings.killSwitch)
-                Toggle(isOn: m.binding(\.strictProtection)) {
-                    Text("Strict protection mode")
-                    Text("Restrict internet access at startup, after route changes and while location checks are inconclusive. Requires the kill switch.")
-                }
-                .disabled(!m.settings.killSwitch)
-                if m.settings.strictProtection {
-                    Text("Verification services, DNS, local networks and configured IP addresses of connecting or connected VPN services remain reachable. An allowed check lifts the restriction; Unblock Now pauses it for two minutes.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Enable Mac-wide kill switch")
+                    Text("Block internet access for the whole Mac when a location rule is violated. Setup asks for your admin password once.")
                 }
                 if m.kill.active {
                     LabeledContent {
                         Button("Unblock Now") { Task { await m.restoreConnection() } }
                     } label: {
-                        Text("Internet is blocked")
+                        Text(m.kill.held ? "Internet access is restricted" : "Internet is blocked")
                         Text(m.kill.reason ?? "Traffic is currently blocked by the kill switch.")
+                    }
+                }
+                if let until = m.pausedUntil {
+                    LabeledContent {
+                        Button("Resume Protection") { m.resume() }
+                    } label: {
+                        Text("Monitoring alerts and blocking are paused")
+                        Text("Resumes at \(until.formatted(date: .omitted, time: .shortened)).")
                     }
                 }
                 if let at = m.kill.reblockAt, !m.kill.active, m.settings.killSwitch {
@@ -516,18 +561,36 @@ struct ProtectionSettings: View {
                     Label(error, systemImage: "exclamationmark.octagon.fill").foregroundStyle(Tone.error.textColor)
                 }
             } header: {
-                Text("Kill switch")
+                Text("Mac-wide kill switch")
             } footer: {
-                Footer("Blocks internet traffic the moment your location isn't allowed, using firewall (pf) rules — the same approach a VPN's network lock uses.")
+                Button("Manage per-app protection…") { (NSApp.delegate as? AppDelegate)?.showSettingsTab("Apps") }
+                    .buttonStyle(.link)
             }
 
+            Section("When to block") {
+                Toggle(isOn: m.binding(\.confirmViolations)) {
+                    Text("Confirm before blocking")
+                    Text("Require a second provider, or the next check, to agree before traffic is cut.")
+                }
+                Toggle(isOn: m.binding(\.holdOnWake)) {
+                    Text("Hold the network during sleep")
+                    Text(m.settings.killSwitch ? "Restrict traffic until the first allowed check after waking, so apps have time to reconnect through the VPN." : "Turn on the Mac-wide kill switch to restrict traffic across sleep and wake.")
+                }
+                .disabled(!m.settings.killSwitch)
+                Toggle(isOn: m.binding(\.strictProtection)) {
+                    Text("Strict protection mode")
+                    Text(m.settings.killSwitch ? "Restrict traffic at startup, after a network change and while a check is inconclusive." : "Turn on the Mac-wide kill switch to restrict traffic during verification.")
+                }
+                .disabled(!m.settings.killSwitch)
+                if m.settings.strictProtection {
+                    Text("Verification services, DNS, local networks and configured IP addresses of connecting or connected VPN services remain reachable. An allowed check lifts the restriction; Unblock Now pauses it for two minutes.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if m.settings.killSwitch {
-                Section {
-                    Label("Armed — a location that isn't allowed immediately blocks all internet traffic, including VPN tunnels. Wi-Fi stays connected and your local network keeps working.",
-                          systemImage: "exclamationmark.shield.fill")
-                        .foregroundStyle(Tone.error.textColor)
+                DisclosureGroup("Recover a blocked connection") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Quitting Whereabouts lifts the block, and nothing is written to your network settings, so a reboot always restores traffic. If it's force-quit while blocked, run this in Terminal:")
+                        Text("Unblock Now gives you two minutes to reconnect your VPN. Quitting Whereabouts normally lifts the block. If you force-quit it while blocked, run this command in Terminal.")
                             .foregroundStyle(.secondary)
                         HStack(alignment: .top) {
                             Text(KillSwitch.manualUnblockCommand)
@@ -546,18 +609,18 @@ struct ProtectionSettings: View {
                 }
             }
 
-            ProtectionTimelineSettings()
-            computerName
-
             Section {
                 Toggle(isOn: m.binding(\.ipv6Check)) { Text("IPv6 exit"); Text("Compare where IPv6 traffic exits with your IPv4 location.") }
                 Toggle(isOn: m.binding(\.udpCheck)) { Text("UDP exit"); Text("Compare the address UDP leaves from, which WebRTC shows sites, with your IP address.") }
                 Toggle(isOn: m.binding(\.dnsCheck)) { Text("DNS resolvers"); Text("Check whether DNS queries are resolved outside your tunnel.") }
             } header: {
-                Text("Leak checks")
+                Text("VPN leak checks")
             } footer: {
                 Footer("The paths that can bypass a VPN even when your IPv4 exit looks right.")
             }
+
+            ProtectionTimelineSettings()
+            computerName
 
             Section {
                 Toggle(isOn: m.binding(\.shareStatus)) {
@@ -590,10 +653,11 @@ struct ProtectionSettings: View {
             }
             Toggle(isOn: m.binding(\.warnComputerName)) {
                 Text("Warn when it includes your name")
-                Text("Shows in the menu and the status window while it does.")
+                Text("Show a warning when the computer name includes your account name.")
             }
-            HStack {
-                TextField("New name", text: $newName, prompt: Text("MacBook Pro"))
+            LabeledContent("New computer name") {
+                TextField("New computer name", text: $newName, prompt: Text("e.g. MacBook Pro"))
+                    .labelsHidden().frame(maxWidth: 190)
                 Button("Rename…") { Task { await m.renameComputer(trimmed) } }
                     .disabled(trimmed.isEmpty || trimmed == current)
             }
@@ -603,7 +667,7 @@ struct ProtectionSettings: View {
         } header: {
             Text("Computer name")
         } footer: {
-            Footer("The router and every device on the network you're on can see this name, VPN or not. Renaming asks for your admin password and changes it in System Settings › General › Sharing too.")
+            Footer("Devices on the local network can see this name. Renaming changes the Mac's sharing settings and asks for your admin password.")
         }
         .onAppear {
             m.refreshComputerName()
@@ -627,7 +691,7 @@ struct AboutSettings: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Whereabouts").font(.title2.bold())
                         Text("Version \(appVersion)").foregroundStyle(.secondary).textSelection(.enabled)
-                        Text("Keeps checking where the internet thinks your Mac is.").foregroundStyle(.secondary)
+                        Text("Monitors your public IP and checks it against your location rules.").foregroundStyle(.secondary)
                     }
                 }
                 .padding(.vertical, 4)
@@ -642,27 +706,37 @@ struct AboutSettings: View {
                 }
                 Toggle(isOn: m.binding(\.checkUpdates)) {
                     Text("Check for updates automatically")
-                    Text("Once a day, ask GitHub whether a newer release is out. A new version shows in the menu.")
+                    Text("Check GitHub daily and show available updates in the menu bar.")
                 }
-                Toggle(isOn: m.binding(\.installUpdates)) {
-                    Text("Install updates automatically")
-                    Text("Download the new version and restart with it, once you've switched to another app.")
-                }
-                .disabled(!m.settings.checkUpdates || !canInstallUpdates)
-                if !canInstallUpdates {
-                    Text("This build is signed ad hoc. Updates require a manual download because there is no publisher identity to verify.")
-                        .font(.caption).foregroundStyle(.secondary)
+                if canInstallUpdates {
+                    Toggle(isOn: m.binding(\.installUpdates)) {
+                        Text("Install updates automatically")
+                        Text(m.settings.checkUpdates ? "Restart with the new version after you switch to another app." : "Turn on automatic checks to use automatic installation.")
+                    }
+                    .disabled(!m.settings.checkUpdates)
+                } else {
+                    LabeledContent {
+                        Link("Open Releases", destination: repoURL.appending(path: "releases"))
+                    } label: {
+                        Text("Manual installation")
+                        Text("Download updates from GitHub for this build.")
+                    }
                 }
             }
 
             Section {
-                Link("What's New in \(appVersion)", destination: repoURL.appending(path: "releases/tag/v\(appVersion)"))
-                Link("Source Code on GitHub", destination: repoURL)
+                Link("Release Notes for \(appVersion)", destination: repoURL.appending(path: "releases/tag/v\(appVersion)"))
                 Link("Report an Issue", destination: repoURL.appending(path: "issues/new"))
-                Link("Alibi, the Companion Browser Extension", destination: URL(string: "https://github.com/doxigo/alibi")!)
-                Link("Git IP Guard, Location Checks for Git", destination: StatusFile.gitIpGuardURL)
+                Link("Source Code", destination: repoURL)
             } header: {
-                Text("Links")
+                Text("Project and support")
+            }
+
+            Section {
+                Link("Alibi browser extension", destination: URL(string: "https://github.com/doxigo/alibi")!)
+                Link("Git IP Guard for Git connections", destination: StatusFile.gitIpGuardURL)
+            } header: {
+                Text("Companion tools")
             } footer: {
                 let copyright = Bundle.main.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String ?? ""
                 Footer("\(copyright). Free software under the GNU General Public License v3.")
@@ -683,7 +757,7 @@ struct AboutSettings: View {
                 }
             }
         } else {
-            Button("Check Now") {
+            Button("Check for Updates") {
                 Task {
                     checking = true
                     failedAt = await m.fetchLatestRelease() ? nil : Date()
@@ -701,5 +775,130 @@ struct AboutSettings: View {
         if let failedAt, failedAt > m.lastUpdateCheck ?? .distantPast { return ("Couldn't reach GitHub", "Check your connection and try again.") }
         if let at = m.lastUpdateCheck { return ("Whereabouts is up to date", "Last checked \(at.formatted(date: .abbreviated, time: .shortened)).") }
         return ("Not checked yet", m.settings.checkUpdates ? "Whereabouts checks once a day." : "Automatic checks are off.")
+    }
+}
+
+struct SensitiveAppSettings: View {
+    @Environment(Monitor.self) private var m
+    @State private var draftIP = ""
+
+    var body: some View {
+        Form {
+            Section("Per-app kill switch") {
+                if m.sensitiveApps.team == nil {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Tone.warning.textColor).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("App blocking is unavailable").font(.headline)
+                            Text("You can save apps and rules here. Blocking their traffic requires a build with an Apple-authorized network filter.")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Toggle(isOn: Binding(get: { m.sensitiveApps.enabled }, set: { enabled in
+                        Task { await m.setSensitiveApps(m.selectedSensitiveApps, enabled: enabled) }
+                    })) {
+                        Text("Block apps on untrusted connections").font(.headline)
+                        Text(filterDetail)
+                    }
+                    .disabled(m.sensitiveApps.busy || Demo.enabled || (m.selectedSensitiveApps.isEmpty && !m.sensitiveApps.enabled))
+                    if let error = m.sensitiveApps.error {
+                        Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.error.textColor)
+                    }
+                }
+                if m.settings.killSwitch {
+                    LabeledContent("The Mac-wide kill switch is on.") {
+                        Button("Open Protection") { (NSApp.delegate as? AppDelegate)?.showSettingsTab("Protection") }
+                    }
+                }
+            }
+
+            Section("Selected apps") {
+                ForEach(m.selectedSensitiveApps, id: \.self) { id in
+                    let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+                    let name = url?.deletingPathExtension().lastPathComponent ?? id
+                    let turnsOff = m.sensitiveApps.enabled && m.selectedSensitiveApps.count == 1
+                    HStack(spacing: 10) {
+                        if let url {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable()
+                                .frame(width: 24, height: 24).accessibilityHidden(true)
+                        }
+                        Text(name)
+                        Spacer()
+                        Button(turnsOff ? "Remove and Turn Off" : "Remove") {
+                            Task { await m.setSensitiveApps(m.selectedSensitiveApps.filter { $0 != id }, enabled: m.sensitiveApps.enabled) }
+                        }
+                        .accessibilityLabel(turnsOff ? "Remove \(name) and turn off app protection" : "Remove \(name)")
+                    }
+                }
+                HStack {
+                    Button("Add Apps…", systemImage: "plus") {
+                        let ids = pickApplications()
+                        guard !ids.isEmpty else { return }
+                        Task { await m.setSensitiveApps(m.selectedSensitiveApps + ids, enabled: m.sensitiveApps.enabled) }
+                    }
+                    if m.selectedSensitiveApps.isEmpty {
+                        Text("Choose the apps you want to protect.").foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .disabled(m.sensitiveApps.busy)
+
+            Section("Connection rules") {
+                LabeledContent {
+                    Button("Edit Location Rules…") { (NSApp.delegate as? AppDelegate)?.showSettingsTab("Location") }
+                } label: {
+                    Text("Location rules")
+                    Text(m.settings.hasLocationRules ? "Your country, provider and connection profile rules apply here." : "No country, provider or connection profile rule is active.")
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Public IPv4 address (optional)")
+                    Text("To restrict these apps to one public IP, enter that address here.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    HStack {
+                        TextField("Public IPv4 address", text: $draftIP, prompt: Text("e.g. 203.0.113.10"))
+                            .labelsHidden().textFieldStyle(.roundedBorder).font(.body.monospacedDigit())
+                            .frame(width: 195).onSubmit(saveIP)
+                        if draftIP != m.settings.sensitiveAppIP {
+                            Button(cleanIP == "" ? "Remove IP rule" : "Save IP", action: saveIP)
+                                .disabled(cleanIP == nil)
+                        }
+                    }
+                    if cleanIP == nil {
+                        Label("Enter four numbers from 0 to 255, separated by dots.", systemImage: "exclamationmark.circle")
+                            .font(.callout).foregroundStyle(Tone.error.textColor)
+                    }
+                }
+                .padding(.vertical, 3)
+                if !m.settings.hasLocationRules && m.settings.sensitiveAppIP.isEmpty {
+                    Text("Add a location rule or a public IP. With neither set, turning on protection blocks all selected apps.")
+                        .font(.callout)
+                }
+            }
+
+            DisclosureGroup("How app blocking works") {
+                Text("Reopen newly added apps to cover existing connections. While protection is on, quitting Whereabouts blocks the selected apps. A split-tunneled app can use a different public IP than the one Whereabouts checks.")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { draftIP = m.settings.sensitiveAppIP }
+    }
+
+    private var filterDetail: String {
+        let filter = m.sensitiveApps
+        if !filter.status.isEmpty { return filter.status }
+        if filter.busy || filter.enabled { return "Waiting for the network filter…" }
+        if m.selectedSensitiveApps.isEmpty { return "Off. Add an app below to turn on protection." }
+        return "Off. Turn on to allow selected apps online only when your connection rules pass."
+    }
+
+    private var cleanIP: String? { normalizedAppIP(draftIP) }
+
+    private func saveIP() {
+        guard let cleanIP else { return }
+        draftIP = cleanIP
+        if cleanIP != m.settings.sensitiveAppIP { m.update { $0.sensitiveAppIP = cleanIP } }
     }
 }

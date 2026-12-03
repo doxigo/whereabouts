@@ -1,3 +1,4 @@
+import AppFilterPolicy
 import Foundation
 
 // The settings/history JSON keeps GeoMeister's exact shape, so its files import as-is.
@@ -9,8 +10,11 @@ enum MenuBarDisplay: String, Codable, CaseIterable {
     case code, name, city, cityCountry, cityCode, flag, full
     var label: String {
         switch self {
+        case .code: return "Country code"
+        case .name: return "Country name"
         case .cityCountry: return "City and country"
         case .cityCode: return "City and country code"
+        case .full: return "Flag, city and country"
         default: return rawValue.capitalized
         }
     }
@@ -104,6 +108,8 @@ struct AppSettings: Codable, Equatable {
     var menuBarClock = MenuBarClock.date
     var launchAtLogin = false
     var killSwitch = false
+    var sensitiveAppIDs: [String] = []
+    var sensitiveAppIP = ""
     /// While the Mac sleeps, block all but the VPN and the app's lookups, until a check after waking passes.
     var holdOnWake = false
     var strictProtection = false
@@ -156,6 +162,7 @@ struct AppSettings: Codable, Equatable {
         domains = domains.compactMap(normalizeDomain).filter { seenDomain.insert($0).inserted }
         intervalMs = min(86_400_000, max(10_000, intervalMs))
         if let zone = homeTimeZone, TimeZone(identifier: zone) == nil { homeTimeZone = nil }
+        sensitiveAppIDs = AppFilter.selection(sensitiveAppIDs)
         var seenApp = Set<String>()
         homeTimeApps = homeTimeApps.filter { !$0.isEmpty && seenApp.insert($0).inserted }
         var profileIDs = Set<UUID>()
@@ -199,6 +206,8 @@ extension AppSettings {
         menuBarClock = c.get(.menuBarClock, menuBarClock)
         launchAtLogin = c.get(.launchAtLogin, launchAtLogin)
         killSwitch = c.get(.killSwitch, killSwitch)
+        sensitiveAppIDs = c.get(.sensitiveAppIDs, sensitiveAppIDs)
+        sensitiveAppIP = c.get(.sensitiveAppIP, sensitiveAppIP)
         holdOnWake = c.get(.holdOnWake, holdOnWake)
         strictProtection = c.get(.strictProtection, strictProtection)
         protectionTimeline = c.get(.protectionTimeline, protectionTimeline)

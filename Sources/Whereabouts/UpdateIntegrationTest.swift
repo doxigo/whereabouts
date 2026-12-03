@@ -1,3 +1,4 @@
+import AppFilterPolicy
 import Foundation
 
 @MainActor func updateIntegrationTest() async {
@@ -24,7 +25,13 @@ import Foundation
             guard !fm.fileExists(atPath: marker.path), fm.fileExists(atPath: installed.appending(path: "Contents/MacOS/Whereabouts").path)
             else { throw UpdateError.invalidRelease }
             try trust.validate(installed)
-            print("update selftest: signed DMG mounted, staged, verified, and replaced an isolated fixture")
+            let damaged = root.appending(path: "Damaged.app")
+            try fm.copyItem(at: installed, to: damaged)
+            guard let bundle = Bundle(url: damaged), let filter = AppFilter.embeddedProvider(in: bundle)?.executableURL
+            else { throw UpdateError.invalidRelease }
+            try Data("damaged filter".utf8).write(to: filter, options: .atomic)
+            guard (try? trust.validate(damaged)) == nil else { throw UpdateError.invalidRelease }
+            print("update selftest: signed DMG retained the embedded filter and a damaged filter was rejected")
         } else {
             print("update selftest: unsigned/ad-hoc build correctly disables installation; signed success path needs a signed build")
         }

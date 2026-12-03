@@ -75,37 +75,42 @@ extension Banner where Actions == EmptyView {
 
 /// A list row with a trailing remove button.
 struct RemovableRow<Content: View>: View {
+    let name: String
     let onRemove: () -> Void
     @ViewBuilder var content: Content
 
     var body: some View {
         HStack {
             HStack { content }.frame(maxWidth: .infinity, alignment: .leading)
-            Button(action: onRemove) { Image(systemName: "minus.circle.fill").foregroundStyle(.secondary) }
-                .buttonStyle(.borderless)
-                .help("Remove")
+            Button("Remove", action: onRemove)
+                .accessibilityLabel("Remove \(name)")
         }
     }
 }
 
 /// A field + Add button that submits on Return.
 struct AddField: View {
+    let label: String
     let placeholder: String
     let onAdd: (String) -> Void
     @State private var text = ""
 
     var body: some View {
-        HStack {
-            TextField(placeholder, text: $text, prompt: Text(placeholder))
-                .labelsHidden()
-                .textFieldStyle(.roundedBorder)
-                .onSubmit(submit)
-            Button("Add", action: submit).disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+            HStack {
+                TextField(label, text: $text, prompt: Text(placeholder))
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(submit)
+                Button("Add", action: submit).disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("Add \(label.lowercased())")
+            }
         }
     }
 
     private func submit() {
-        let value = text.trimmingCharacters(in: .whitespaces)
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
         onAdd(value)
         text = ""
@@ -127,7 +132,7 @@ struct SearchPicker: View {
     }
 
     var body: some View {
-        Button(title) { shown = true }
+        Button(title) { query = ""; shown = true }
             .popover(isPresented: $shown, arrowEdge: .bottom) {
                 VStack(spacing: 0) {
                     TextField(prompt, text: $query)
@@ -144,6 +149,12 @@ struct SearchPicker: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                    }
+                    .overlay {
+                        if results.isEmpty {
+                            Text(query.isEmpty ? "No items available" : "No matches for this search")
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .frame(width: 300, height: 340)
@@ -166,6 +177,23 @@ struct CountryPicker: View {
         SearchPicker(title: title, prompt: "Search countries",
                      items: Countries.all.filter { !exclude.contains($0.code) }.map { ($0.code, "\(Countries.flag($0.code)) \($0.name)", $0.code) },
                      onPick: onPick)
+    }
+}
+
+struct RuleLocations: View {
+    let rule: SiteRule
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(rule.locations, id: \.key) { location in
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text(Countries.flag(location.countryCode)).accessibilityHidden(true)
+                    Text(location.label).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(rule.requirement)
     }
 }
 

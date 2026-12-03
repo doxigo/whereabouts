@@ -16,6 +16,7 @@ enum UpdateError: LocalizedError {
 }
 
 struct UpdateTrust {
+    private static let validationFlags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
     let requirement: SecRequirement
     let certificate: Data
 
@@ -31,14 +32,14 @@ struct UpdateTrust {
 
     func validate(_ app: URL) throws {
         let code = try Self.code(at: app)
-        guard SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), requirement) == errSecSuccess,
+        guard SecStaticCodeCheckValidity(code, Self.validationFlags, requirement) == errSecSuccess,
               try Self.certificate(of: code) == certificate else { throw UpdateError.wrongSigner }
     }
 
     private static func code(at app: URL) throws -> SecStaticCode {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
-              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), nil) == errSecSuccess
+              SecStaticCodeCheckValidity(code, validationFlags, nil) == errSecSuccess
         else { throw UpdateError.untrustedBuild }
         return code
     }

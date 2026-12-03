@@ -2,23 +2,42 @@ import SwiftUI
 
 struct StatusView: View {
     @Environment(Monitor.self) private var m
+    @State private var copiedIP: String?
 
     var body: some View {
-        Form {
-            killSwitchBanners
-            Section { hero }
-            if m.settings.browserWatch && m.site.state != .disabled { activeSite }
-            location
-            if m.leak.ipv6.state != .off || m.leak.udp.state != .off || m.leak.dns.state != .off { leakChecks }
-            if !m.reach.isEmpty { reachability }
-            RecentActivity()
+        ScrollViewReader { scroll in
+            Form {
+                connectionSummary
+                killSwitchBanners
+                warnings
+                let watching = m.settings.browserWatch && m.site.state != .disabled
+                let siteNeedsAttention = [.mismatch, .blocked, .unsupported].contains(m.site.state)
+                if watching && siteNeedsAttention { activeSite }
+                connectionDetails
+                if watching && !siteNeedsAttention { activeSite }
+                if m.leak.ipv6.state != .off || m.leak.udp.state != .off || m.leak.dns.state != .off { leakChecks }
+                if !m.reach.isEmpty { reachability }
+                RecentActivity()
+            }
+            .formStyle(.grouped)
+            .task {
+                await Task.yield()
+                scroll.scrollTo("connection-summary", anchor: .top)
+            }
         }
-        .formStyle(.grouped)
         .toolbar {
-            ToolbarItemGroup {
-                Button { Task { await m.checkAll() } } label: { Label("Check Now", systemImage: "arrow.clockwise") }
-                    .disabled(m.isCheckingAll)
-                    .help("Check now")
+            ToolbarItem {
+                Button { Task { await m.checkAll() } } label: {
+                    if m.isCheckingAll {
+                        ProgressView().controlSize(.small).accessibilityLabel("Checking connection")
+                    } else {
+                        Label("Check Now", systemImage: "arrow.clockwise")
+                    }
+                }
+                .disabled(m.isCheckingAll)
+                .help("Check now")
+            }
+            ToolbarItem {
                 Button { (NSApp.delegate as? AppDelegate)?.openSettings() } label: { Label("Settings", systemImage: "gearshape") }
                     .help("Settings")
             }
@@ -27,11 +46,11 @@ struct StatusView: View {
 
     @ViewBuilder private var killSwitchBanners: some View {
         if m.kill.active {
-            // The hero or the active-site section usually says why already; repeat it only when neither does.
+            // The location and site rows already show their violation messages.
             let reason = m.kill.reason.flatMap { $0 == m.geo.message || $0 == m.site.message ? nil : $0 }
             Section {
                 Banner(color: .red, icon: "xmark.shield.fill",
-                       text: [reason, "The kill switch is blocking internet traffic at the firewall — your local network still works."]
+                       text: [reason, m.kill.held ? "Traffic is restricted until your connection is verified." : "The Mac-wide kill switch is blocking internet traffic. Your local network is still available."]
                            .compactMap { $0 }.joined(separator: " ")) {
                     Button("Unblock Network") { Task { await m.restoreConnection() } }
                 }
@@ -43,7 +62,7 @@ struct StatusView: View {
         if let until = m.pausedUntil {
             Section {
                 Banner(color: .orange, icon: "pause.circle.fill",
-                       text: "Paused until \(until.formatted(date: .omitted, time: .shortened)) — no alerts, and the kill switch won't block.") {
+                       text: "Paused until \(until.formatted(date: .omitted, time: .shortened)). Alerts and automatic blocking will resume then.") {
                     Button("Resume") { m.resume() }
                 }
             }
@@ -58,70 +77,126 @@ struct StatusView: View {
         }
     }
 
-    private var hero: some View {
+    private var connectionSummary: some View {
         let loc = m.geo.location
-        return VStack(spacing: 6) {
-            Text(Countries.flag(loc?.countryCode)).font(.system(size: 52))
-            Text(loc?.country ?? Countries.name(loc?.countryCode) ?? "—").font(.title2.bold())
-            StatusBadge(tone: m.geoBadge.tone, text: m.geoBadge.label)
-            Text(m.geo.message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            if m.geo.kind == .safe && !m.settings.hasLocationRules {
-                Button("Set Up Rules…") { (NSApp.delegate as? AppDelegate)?.showSettingsTab("Location") }
-            }
-            // Every open issue, so "Allowed" never hides one; the details are in the sections below.
-            ForEach(m.connectionIssues, id: \.self) {
-                Label($0, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(Tone.warning.textColor)
-            }
-            ForEach(m.consistency, id: \.kind) { w in
-                Label(w.title, systemImage: w.kind.symbol).font(.callout).foregroundStyle(Tone.warning.textColor).help(w.detail)
-            }
-            if let checked = m.geo.checkedAt {
-                TimelineView(.periodic(from: .now, by: 15)) { _ in
-                    Text("Checked \(checked.formatted(.relative(presentation: .named)))")
-                        .font(.caption).foregroundStyle(.tertiary)
+        let place = [loc?.city, loc?.country ?? Countries.name(loc?.countryCode) ?? loc?.countryCode]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ", ")
+        let verdict = m.connectionBadge
+        return Section {
+            HStack(alignment: .center, spacing: 12) {
+                if let code = loc?.countryCode {
+                    Text(Countries.flag(code)).font(.system(size: 33)).accessibilityHidden(true)
                 }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(place.isEmpty ? "Connection status" : place)
+                        .font(.title2.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    StatusBadge(tone: verdict.tone, text: verdict.label)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 4)
+            .id("connection-summary")
+            if let ip = loc?.ip {
+                LabeledContent {
+                    Text(ip).monospacedDigit().textSelection(.enabled)
+                    Button(copiedIP == ip ? "Copied" : "Copy") {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        if pasteboard.setString(ip, forType: .string) { copiedIP = ip }
+                    }
+                    .accessibilityLabel("Copy public IP address")
+                    .task(id: copiedIP) {
+                        guard copiedIP != nil else { return }
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        copiedIP = nil
+                    }
+                } label: { Text("Public IP") }
+            }
+            if m.geo.kind != .safe || m.settings.activeProfile != nil {
+                Text(m.geo.message).font(.callout)
+            }
+            if m.geo.kind == .safe && !m.settings.hasLocationRules {
+                Button("Set Up Location Rules…") { (NSApp.delegate as? AppDelegate)?.showSettingsTab("Location") }
             }
             if m.geo.confirmed == false {
-                Text("Waiting for a second check to confirm this before acting on it.")
-                    .font(.caption).foregroundStyle(Tone.warning.textColor)
+                Label("Waiting for independent confirmation.", systemImage: "clock")
+                    .foregroundStyle(Tone.warning.textColor)
+            }
+        } footer: {
+            if let checked = m.geo.checkedAt, m.geo.kind != .checking {
+                TimelineView(.periodic(from: .now, by: 15)) { _ in
+                    Text("Last location check \(checked.formatted(.relative(presentation: .named)))")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 6)
+    }
+
+    @ViewBuilder private var warnings: some View {
+        let issues = m.connectionIssues
+        let consistency = m.consistency
+        if !issues.isEmpty || !consistency.isEmpty {
+            Section("Needs attention") {
+                ForEach(issues, id: \.self) { issue in
+                    Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.warning.textColor)
+                }
+                ForEach(consistency, id: \.kind) { warning in
+                    LabeledContent {
+                        if let tab = warning.kind.settingsTab {
+                            Button("Open \(tab)") { (NSApp.delegate as? AppDelegate)?.showSettingsTab(tab) }
+                        } else if let url = warning.kind.systemPane {
+                            Button("Open Date & Time") { NSWorkspace.shared.open(url) }
+                        }
+                    } label: {
+                        Text(warning.title)
+                        Text(warning.detail)
+                    }
+                }
+            }
+        }
     }
 
     private var activeSite: some View {
-        Section("Active site") {
-            LabeledContent {
-                StatusBadge(tone: m.site.state.tone, text: m.site.state.label)
-            } label: {
-                Text(m.site.host ?? "No ruled site")
-                if let browser = m.site.browser { Text(browser) }
-            }
-            Text(m.site.message).foregroundStyle(m.site.state == .mismatch ? Tone.error.textColor : .secondary)
-            if let rule = m.site.rule {
-                Text("Rule: \(rule.domain) → \(rule.requirement)").font(.caption).foregroundStyle(.tertiary)
+        Section("Browser monitoring") {
+            if m.site.state == .idle {
+                HStack {
+                    Text(m.site.message).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Site Rules…") { (NSApp.delegate as? AppDelegate)?.showSettingsTab("Sites") }
+                }
+            } else {
+                LabeledContent {
+                    StatusBadge(tone: m.site.state.tone, text: m.site.state.label)
+                } label: {
+                    Text(m.site.host ?? m.site.browser ?? "Active tab")
+                    if m.site.host != nil, let browser = m.site.browser { Text(browser) }
+                }
+                if m.site.state != .match || m.site.rule == nil {
+                    Text(m.site.message).foregroundStyle(m.site.state == .mismatch ? Tone.error.textColor : .secondary)
+                }
+                if let rule = m.site.rule {
+                    LabeledContent(rule.domain == m.site.host ? "Allowed locations" : "Rule for \(rule.domain)") {
+                        RuleLocations(rule: rule)
+                    }
+                }
             }
         }
     }
 
-    private var location: some View {
+    private var connectionDetails: some View {
         let loc = m.geo.location
-        let flag = loc?.isVpn.map { $0 ? "Detected" : "Not detected" } ?? "Unknown"
-        return Section("Location") {
-            LabeledContent("IP address", value: loc?.ip ?? "—").monospacedDigit()
-            LabeledContent("Country", value: loc.map { "\(Countries.flag($0.countryCode)) \($0.country ?? "—")" } ?? "—")
-            LabeledContent("City", value: loc?.city ?? "—")
-            LabeledContent("ISP", value: loc?.isp ?? "—")
-            LabeledContent("Network ASN", value: loc?.asn.map { "AS\($0)" } ?? "Unknown")
-            // The provider only says "looks like a proxy"; the name comes from the machine. IP databases
-            // know who registered the address, not the VPN brand, so a VPN on the router stays unnamed.
-            LabeledContent("VPN / Proxy", value: m.geo.vpnName.map { "\(flag) · \($0)" } ?? flag)
-                .help(loc?.isVpn == true && m.geo.vpnName == nil
-                      ? "No VPN app or tunnel is running on this Mac, so it's likely on your router or network, where Whereabouts can't see its name." : "")
-            // Live: Match time zone changes it, and NSSystemTimeZoneDidChange refreshes it.
-            LabeledContent("IP time zone", value: loc?.timeZone.map(zoneName) ?? "Unknown")
-            LabeledContent("Mac time zone", value: zoneName(m.systemTimeZone))
+        let detection = loc?.isVpn.map { $0 ? "Detected" : "Not detected" } ?? "Unknown"
+        return Section("Network connection") {
+            LabeledContent("Internet provider", value: loc?.isp ?? "Unknown")
+            LabeledContent("VPN or proxy", value: m.geo.vpnName ?? detection)
+            DisclosureGroup("Network details") {
+                if m.geo.vpnName != nil {
+                    LabeledContent("IP provider's VPN detection", value: detection)
+                }
+                LabeledContent("Network number (ASN)", value: loc?.asn.map { "AS\($0)" } ?? "Unknown")
+                LabeledContent("IP time zone", value: loc?.timeZone.map(zoneName) ?? "Unknown")
+                LabeledContent("Mac time zone", value: zoneName(m.systemTimeZone))
+            }
         }
         .textSelection(.enabled)
     }
@@ -143,14 +218,15 @@ struct StatusView: View {
     }
 
     private func leakRow(_ title: String, tone: Tone, label: String, message: String, isLeak: Bool, details: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        DisclosureGroup {
+            Text(message).font(.callout).foregroundStyle(isLeak ? Tone.error.textColor : .secondary)
+            ForEach(details, id: \.self) { Text($0).font(.callout).textSelection(.enabled) }
+        } label: {
             HStack {
-                Text(title).bold()
+                Text(title)
                 Spacer()
                 StatusBadge(tone: tone, text: label)
             }
-            Text(message).font(.callout).foregroundStyle(isLeak ? Tone.error.textColor : .secondary)
-            ForEach(details, id: \.self) { Text($0).font(.caption).foregroundStyle(.tertiary).textSelection(.enabled) }
         }
     }
 
@@ -161,8 +237,8 @@ struct StatusView: View {
                 HStack {
                     StatusBadge(tone: result.status.tone, text: result.host)
                     Spacer()
-                    Text(result.status == .reachable ? result.latencyMs.map { "\($0) ms" } ?? "" : result.status == .blocked ? "blocked" : "…")
-                        .monospacedDigit().foregroundStyle(.tertiary)
+                    Text(result.status == .reachable ? result.latencyMs.map { "Reachable · \($0) ms" } ?? "Reachable" : result.status == .blocked ? "Blocked" : "Checking…")
+                        .monospacedDigit().foregroundStyle(.secondary)
                 }
             }
         }
@@ -173,6 +249,16 @@ struct StatusView: View {
 // MARK: - Labels & tones
 
 extension Monitor {
+    var connectionBadge: (tone: Tone, label: String) {
+        switch statusMark(geo: geo.kind, site: site.state, blocked: kill.active, leaking: leaking) {
+        case .blocked: return kill.held ? (.warning, "Network restricted") : (.error, "Internet blocked")
+        case .refused: return (.error, geo.kind == .violation ? "Location rule violated" : "Website location mismatch")
+        case .leak: return (.error, "Leak detected")
+        case .admitted: return settings.hasLocationRules ? (.success, "Location allowed") : (.neutral, "No location rules")
+        case .offline, .unknown, .checking: return geoBadge
+        }
+    }
+
     /// The verdict's badge. "Allowed" with no rule at all would read as protection, so it says so instead.
     var geoBadge: (tone: Tone, label: String) {
         geo.kind == .safe && !settings.hasLocationRules ? (.neutral, "No rules") : (geo.kind.tone, geo.kind.label)

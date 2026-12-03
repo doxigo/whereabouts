@@ -1,4 +1,5 @@
 import AppKit
+import AppFilterPolicy
 import Network
 import SwiftUI
 import Observation
@@ -16,6 +17,7 @@ final class Monitor {
     var lastSiteHost: String?
     var leak = LeakStatus()
     var kill = KillSwitchStatus()
+    let sensitiveApps = SensitiveApps()
     private(set) var history: [HistoryEntry]
     var timeline: [ProtectionEvent]
     @ObservationIgnored let timelineWriter: TimelineWriter?
@@ -128,6 +130,7 @@ final class Monitor {
 
     func start() {
         if Demo.enabled { Demo.apply(to: self); return }
+        Task { await sensitiveApps.start() }
         AlibiHost.install()
         AlibiHost.announce()
         watchAlibiWish()
@@ -144,7 +147,12 @@ final class Monitor {
         prepareSleepHold()
         _ = loop(every: 86_400, delay: 30) { await $0.checkForUpdate() }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.holdForSleep() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let previous = self.pathChanges
+                self.holdForSleep()
+                if self.sensitiveApps.enabled, previous == self.pathChanges { self.markChecking("Mac is going to sleep.") }
+            }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.markChecking("Mac woke from sleep."); self?.recheckConnectivity() }
@@ -187,6 +195,10 @@ final class Monitor {
             || old.connectionProfilesEnabled != next.connectionProfilesEnabled || old.activeProfile != next.activeProfile
         if old.protectionTimeline != next.protectionTimeline { recordProtection("Recording", "Protection timeline enabled.") }
         if rulesChanged { markChecking("Location rules changed.") }
+        if old.sensitiveAppIP != next.sensitiveAppIP || old.intervalMs != next.intervalMs {
+            sensitiveApps.approval(nil, interval: next.intervalMs)
+            if !testing, sensitiveApps.enabled, old.intervalMs == next.intervalMs { Task { await checkGeo() } }
+        }
         if testing { return }
         Store.save(next)
         if old.strictProtection != next.strictProtection {
@@ -408,7 +420,7 @@ final class Monitor {
             let satisfied = path.status == .satisfied
             // Wi-Fi link quality is part of the path too, so it going good → moderate → good fires
             // updates on an unchanged route. Only these fields say where traffic goes.
-            let route = "\(path.status) \(path.availableInterfaces.map(\.name)) \(path.gateways) \(path.supportsIPv4) \(path.supportsIPv6) \(path.supportsDNS)"
+            let route = AppFilter.route(path)
             Task { @MainActor in
                 guard let self else { return }
                 self.pathSatisfied = satisfied
@@ -432,6 +444,7 @@ final class Monitor {
     /// The last answer may belong to the old route: status.json says "checking" until the
     /// re-check lands, so no reader acts on a stale "safe" after the VPN drops.
     func markChecking(_ reason: String = "Network route changed.") {
+        sensitiveApps.approval(nil, interval: settings.intervalMs)
         pathChanges += 1
         protection.invalidate()
         vpnLookup = nil
@@ -526,9 +539,14 @@ final class Monitor {
         }
 
         var status: GeoStatus
-        if let (location, source) = await lookup() {
-            guard pathChanges == pathAtStart, !Task.isCancelled else { return geo }
+        let lookupStarted = DispatchTime.now()
+        let sample = await lookup()
+        guard pathChanges == pathAtStart, !Task.isCancelled else { return geo }
+        if sample == nil { sensitiveApps.approval(nil, interval: settings.intervalMs) }
+        if let (location, source) = sample {
             let verdict = evaluateLocation(location, settings)
+            let permitted = permitsSensitiveApps(verdict.kind, location: location, settings: settings)
+            sensitiveApps.approval(permitted ? lookupStarted : nil, interval: settings.intervalMs)
             // Naming the VPN takes a process or two, and the answer only changes with the interfaces.
             let interfaces = ipv4InterfaceNames()
             if !testing && vpnLookup?.interfaces != interfaces {

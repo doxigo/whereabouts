@@ -3,7 +3,12 @@ import SwiftUI
 struct ActivityGroup: Identifiable {
     var entries: [HistoryEntry]
     var latest: HistoryEntry { entries[0] }
-    var id: Double { latest.id }
+    // Preserve the row and any in-flight animation when a newer matching event arrives.
+    var id: Double { entries.last!.id }
+
+    func isExpanded(in expandedEvents: Set<Double>) -> Bool {
+        entries.contains { expandedEvents.contains($0.id) }
+    }
 }
 
 func activityGroups(_ history: [HistoryEntry], calendar: Calendar) -> [ActivityGroup] {
@@ -20,8 +25,10 @@ func activityGroups(_ history: [HistoryEntry], calendar: Calendar) -> [ActivityG
 
 struct RecentActivity: View {
     @Environment(Monitor.self) private var m
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showAll = false
     @State private var confirmingClear = false
+    @State private var expandedEvents: Set<Double> = []
 
     private var calendar: Calendar {
         var calendar = Calendar.current
@@ -31,7 +38,8 @@ struct RecentActivity: View {
 
     var body: some View {
         let groups = activityGroups(m.history, calendar: calendar)
-        let visible = Array(groups.prefix(showAll ? groups.count : 10))
+        let previewCount = 10
+        let visible = Array(groups.prefix(showAll ? groups.count : previewCount))
         Section {
             if visible.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -46,7 +54,10 @@ struct RecentActivity: View {
                         .font(.caption.weight(.semibold)).foregroundStyle(Color.primary.opacity(0.75))
                 }
                 if group.entries.count > 1 {
-                    DisclosureGroup {
+                    DisclosureGroup(isExpanded: Binding(get: { group.isExpanded(in: expandedEvents) }, set: { open in
+                        if open { expandedEvents.insert(group.latest.id) }
+                        else { expandedEvents.subtract(group.entries.map(\.id)) }
+                    })) {
                         ForEach(group.entries) { entry in
                             HStack {
                                 Text(entry.date.formatted(Date.FormatStyle(date: .omitted, time: .standard, timeZone: calendar.timeZone))).monospacedDigit()
@@ -60,10 +71,18 @@ struct RecentActivity: View {
                 } else {
                     ActivityRow(group: group, timeZone: calendar.timeZone).padding(.leading, 12)
                 }
-            }
-            if groups.count > 10 {
-                Button(showAll ? "Show Less" : "Show All Saved Activity") { showAll.toggle() }
+                if index + 1 == previewCount && groups.count > previewCount {
+                    Button {
+                        withTransaction(InlineDisclosureStyle.toggleTransaction(reduceMotion: reduceMotion, event: NSApp.currentEvent?.type)) {
+                            showAll.toggle()
+                        }
+                    } label: {
+                        Text(showAll ? "Show Less" : "Show All Saved Activity")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
                     .buttonStyle(.link)
+                }
             }
         } header: {
             HStack {
@@ -83,6 +102,10 @@ struct RecentActivity: View {
             Button("Clear History", role: .destructive) { m.clearHistory() }
         } message: {
             Text("This permanently deletes saved location history. The protection timeline is stored separately.")
+        }
+        .onChange(of: m.history.first?.id) {
+            // Keep one current event per open group as history grows and old events expire.
+            expandedEvents = Set(groups.filter { $0.isExpanded(in: expandedEvents) }.map { $0.latest.id })
         }
     }
 }

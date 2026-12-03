@@ -22,7 +22,7 @@ It doesn't ask whether the VPN is connected; it asks where you appear to be and 
 
 ## Operating Context
 
-- Lives in the menu bar (`LSUIElement`), no Dock icon. The app icon is seen in Finder and /Applications, Spotlight, System Settings (Login Items, Automation, Notifications), the About/Settings windows, and on every notification banner, which is the moment something has gone wrong.
+- Lives in the menu bar (`LSUIElement`). While Settings is open, Whereabouts also appears in the Dock and Command-Tab. The app icon is seen in Finder and /Applications, Spotlight, System Settings (Login Items, Automation, Notifications), the About/Settings windows, and on every notification banner, which is the moment something has gone wrong.
 - The menu-bar item is a status glyph plus a place label. Glyph states today (SF Symbols): safe, violation, leak (orange), kill switch engaged, unknown, offline, checking. Template (monochrome) by default; colored when the "menu bar color" alert is on.
 - Lookups use HTTPS IP echoes and ipwho.is/ipapi.co metadata. VPN names come from macOS; unavailable provider flags remain unknown.
 

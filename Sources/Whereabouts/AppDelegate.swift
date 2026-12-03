@@ -55,7 +55,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !hasVisibleWindows { showStatus() }
+        if let settingsWindow {
+            present(settingsWindow)
+        } else if !hasVisibleWindows {
+            showStatus()
+        }
         return true
     }
 
@@ -246,7 +250,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     private func mainMenu() -> NSMenu {
-        // Accessory apps never show this bar, but it's what makes ⌘C/⌘V/⌘W/⌘, work in the windows.
         let main = NSMenu()
         func submenu(_ title: String, _ items: [NSMenuItem]) {
             let menu = NSMenu(title: title)
@@ -284,7 +287,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func showStatus() {
         if statusWindow == nil {
-            let host = NSHostingController(rootView: StatusView().environment(monitor))
+            let root = StatusView().environment(monitor).disclosureGroupStyle(InlineDisclosureStyle())
+            let host = NSHostingController(rootView: root)
             host.sceneBridgingOptions = [.toolbars, .title]
             let window = NSWindow(contentViewController: host)
             window.title = "Whereabouts"
@@ -305,8 +309,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let tabs = NSTabViewController()
             tabs.tabStyle = .toolbar
             func tab<V: View>(_ title: String, _ symbol: String, _ view: V) {
-                let host = NSHostingController(rootView: view.environment(monitor))
-                host.preferredContentSize = NSSize(width: 560, height: 620)
+                let root = view.environment(monitor)
+                    .textFieldStyle(.roundedBorder)
+                    .toggleStyle(.switch)
+                    .disclosureGroupStyle(InlineDisclosureStyle())
+                let host = NSHostingController(rootView: root)
+                host.preferredContentSize = NSSize(width: 640, height: 620)
                 host.title = title // becomes the window title
                 let item = NSTabViewItem(viewController: host)
                 item.label = title
@@ -318,14 +326,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             tab("Time Zone", "clock", TimeZoneSettings())
             tab("Sites", "safari", SiteSettings())
             tab("Protection", "lock.shield", ProtectionSettings())
+            tab("Apps", "app.dashed", SensitiveAppSettings())
             tab("About", "info.circle", AboutSettings())
             let window = NSWindow(contentViewController: tabs)
-            window.styleMask = [.titled, .closable]
+            window.styleMask = [.titled, .closable, .miniaturizable]
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.center()
             settingsWindow = window
         }
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         present(settingsWindow!)
     }
 
@@ -333,7 +343,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === statusWindow { statusWindow = nil }
-        if window === settingsWindow { settingsWindow = nil }
+        if window === settingsWindow {
+            settingsWindow = nil
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     func showSettingsTab(_ tab: String) {
@@ -347,6 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // app is in front: the window opened behind that app, or in front but unfocused, taking a
         // click before it answered. Ignoring other apps activates regardless.
         NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
     }

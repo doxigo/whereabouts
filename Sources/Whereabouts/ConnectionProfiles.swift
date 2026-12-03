@@ -56,14 +56,19 @@ struct ConnectionProfileSettings: View {
 
     var body: some View {
         Section {
-            Toggle("Enable connection profiles", isOn: m.binding(\.connectionProfilesEnabled))
+            Toggle(isOn: m.binding(\.connectionProfilesEnabled)) {
+                Text("Check against a connection profile")
+                Text("Require both a matching location and an allowed network number (ASN).")
+            }
             if m.settings.connectionProfilesEnabled {
-                Picker("Active profile", selection: m.binding(\.activeProfileID)) {
-                    Text("Choose a profile").tag(Optional<UUID>.none)
-                    ForEach(m.settings.connectionProfiles) { Text($0.name).tag(Optional($0.id)) }
+                if !m.settings.connectionProfiles.isEmpty {
+                    Picker("Active profile", selection: m.binding(\.activeProfileID)) {
+                        Text("Choose a profile").tag(Optional<UUID>.none)
+                        ForEach(m.settings.connectionProfiles) { Text($0.name).tag(Optional($0.id)) }
+                    }
                 }
                 if m.settings.activeProfile == nil {
-                    Text("Choose a profile to verify the connection. Until then its status is unknown.")
+                    Text(m.settings.connectionProfiles.isEmpty ? "Add a profile to verify this connection. Its status is unknown until a profile is active." : "Choose an active profile to verify this connection.")
                         .foregroundStyle(Tone.warning.textColor)
                 }
             }
@@ -75,18 +80,16 @@ struct ConnectionProfileSettings: View {
                         Text(profile.asns.map { "AS\($0)" }.joined(separator: ", ")).font(.caption)
                     }
                     Spacer()
-                    Button("Edit") { draft = profile }
-                    Button(role: .destructive) {
-                        m.update { $0.connectionProfiles.removeAll { $0.id == profile.id } }
-                    } label: { Image(systemName: "trash") }
-                    .help("Delete \(profile.name)").accessibilityLabel("Delete \(profile.name)")
+                    Button("Edit…") { draft = profile }.accessibilityLabel("Edit \(profile.name)")
+                    Button("Remove") { m.update { $0.connectionProfiles.removeAll { $0.id == profile.id } } }
+                        .accessibilityLabel("Remove \(profile.name)")
                 }
             }
-            Button("Add Profile...") { draft = ConnectionProfile() }
+            Button("Add Profile…", systemImage: "plus") { draft = ConnectionProfile() }
         } header: {
             Text("Connection profiles")
         } footer: {
-            Footer("The selected profile requires an allowed country or city AND an exact ASN match. Existing country, provider and site rules still apply. Disabling profiles keeps them saved.")
+            Footer("Profiles add to your country and provider rules. Turning checks off keeps your profiles saved.")
         }
         .sheet(item: $draft) { profile in
             ConnectionProfileEditor(profile: profile) { saved in
@@ -118,9 +121,9 @@ private struct ConnectionProfileEditor: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Connection profile").font(.headline)
             Form {
-                TextField("Name", text: $profile.name)
+                TextField("Profile name", text: $profile.name, prompt: Text("e.g. Work VPN"))
                 ForEach(profile.locations, id: \.key) { location in
-                    RemovableRow(onRemove: { profile.locations.removeAll { $0.key == location.key } }) { Text(location.label) }
+                    RemovableRow(name: location.label, onRemove: { profile.locations.removeAll { $0.key == location.key } }) { Text(location.label) }
                 }
                 HStack {
                     CountryPicker(title: pending.country.flatMap(Countries.name) ?? "Choose Country...") { pending.country = $0 }
@@ -134,7 +137,7 @@ private struct ConnectionProfileEditor: View {
                     Text("Enter valid AS numbers from 1 to 4294967295.").foregroundStyle(Tone.error.textColor)
                 }
                 if let location = m.geo.location, let code = location.countryCode, let asn = location.asn {
-                    Button("Use Current Location and ASN") {
+                    Button("Replace With Current Location and ASN") {
                         profile.locations = [SiteLocation(countryCode: code, country: location.country ?? code, city: location.city)]
                         pending = PendingSiteLocation()
                         asns = "AS\(asn)"
