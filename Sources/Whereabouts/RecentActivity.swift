@@ -40,6 +40,7 @@ struct RecentActivity: View {
         let groups = activityGroups(m.history, calendar: calendar)
         let previewCount = 10
         let visible = Array(groups.prefix(showAll ? groups.count : previewCount))
+        let chevronInset = visible.contains { $0.entries.count > 1 } ? InlineDisclosureStyle.chevronInset : 0
         Section {
             if visible.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -69,7 +70,7 @@ struct RecentActivity: View {
                         ActivityRow(group: group, timeZone: calendar.timeZone)
                     }
                 } else {
-                    ActivityRow(group: group, timeZone: calendar.timeZone).padding(.leading, 12)
+                    ActivityRow(group: group, timeZone: calendar.timeZone).padding(.trailing, chevronInset)
                 }
                 if index + 1 == previewCount && groups.count > previewCount {
                     Button {

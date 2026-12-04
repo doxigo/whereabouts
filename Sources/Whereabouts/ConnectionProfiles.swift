@@ -121,16 +121,22 @@ private struct ConnectionProfileEditor: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Connection profile").font(.headline)
             Form {
-                TextField("Profile name", text: $profile.name, prompt: Text("e.g. Work VPN"))
+                LabeledContent("Profile name") {
+                    TextField("Profile name", text: $profile.name, prompt: Text("e.g. Work VPN"))
+                        .labelsHidden().textFieldStyle(.field).frame(maxWidth: 280)
+                }
                 ForEach(profile.locations, id: \.key) { location in
                     RemovableRow(name: location.label, onRemove: { profile.locations.removeAll { $0.key == location.key } }) { Text(location.label) }
                 }
                 HStack {
                     CountryPicker(title: pending.country.flatMap(Countries.name) ?? "Choose Country...") { pending.country = $0 }
-                    TextField("City (optional)", text: $pending.city)
+                    TextField("City", text: $pending.city, prompt: Text("City (optional)")).labelsHidden().textFieldStyle(.field)
                     Button("Add") { pending.add(to: &profile.locations) }.disabled(pending.country == nil)
                 }
-                TextField("Allowed ASNs", text: $asns, prompt: Text("AS64500, AS64501"))
+                LabeledContent("Allowed ASNs") {
+                    TextField("Allowed ASNs", text: $asns, prompt: Text("AS64500, AS64501"))
+                        .labelsHidden().textFieldStyle(FieldStyle(invalid: !asns.isEmpty && parseASNs(asns) == nil)).frame(maxWidth: 280)
+                }
                 Text("Use exact network numbers, separated by commas. A country with no city allows that whole country.")
                     .font(.caption).foregroundStyle(.secondary)
                 if !asns.isEmpty && parseASNs(asns) == nil {

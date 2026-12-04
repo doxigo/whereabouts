@@ -88,6 +88,50 @@ struct RemovableRow<Content: View>: View {
     }
 }
 
+/// The app's text field: a white well with a hairline border, an accent ring while it has focus
+/// and a red border while its value is invalid. `.roundedBorder` in a grouped form draws a grey
+/// well on a grey card, which reads as disabled.
+struct FieldStyle: TextFieldStyle {
+    var invalid = false
+    var icon: String?
+    var alignment = TextAlignment.leading
+
+    func _body(configuration: TextField<Self._Label>) -> some View {
+        Chrome(invalid: invalid, icon: icon) { configuration.multilineTextAlignment(alignment) }
+    }
+
+    private struct Chrome<Field: View>: View {
+        let invalid: Bool
+        let icon: String?
+        @ViewBuilder let field: Field
+        @FocusState private var focused: Bool
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.colorSchemeContrast) private var contrast
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+            let tint = invalid ? Tone.error.color : Color.accentColor
+            HStack(spacing: 5) {
+                if let icon { Image(systemName: icon).foregroundStyle(.secondary).accessibilityHidden(true) }
+                field.textFieldStyle(.plain).focused($focused)
+            }
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(shape.fill(Color(nsColor: .textBackgroundColor)))
+            .overlay(shape.strokeBorder(focused || invalid ? tint : Color.primary.opacity(contrast == .increased ? 0.6 : 0.22),
+                                        lineWidth: focused || invalid ? 1.5 : 1))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(tint.opacity(focused ? 0.3 : 0), lineWidth: 3).padding(-3))
+            .opacity(enabled ? 1 : 0.5)
+            .animation(.easeOut(duration: 0.15), value: focused)
+        }
+    }
+}
+
+extension TextFieldStyle where Self == FieldStyle {
+    static var field: FieldStyle { FieldStyle() }
+    static var searchField: FieldStyle { FieldStyle(icon: "magnifyingglass") }
+}
+
 /// A field + Add button that submits on Return.
 struct AddField: View {
     let label: String
@@ -101,7 +145,7 @@ struct AddField: View {
             HStack {
                 TextField(label, text: $text, prompt: Text(placeholder))
                     .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.field)
                     .onSubmit(submit)
                 Button("Add", action: submit).disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel("Add \(label.lowercased())")
@@ -136,7 +180,7 @@ struct SearchPicker: View {
             .popover(isPresented: $shown, arrowEdge: .bottom) {
                 VStack(spacing: 0) {
                     TextField(prompt, text: $query)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.searchField)
                         .padding(8)
                         .onSubmit { if let first = results.first { pick(first.id) } }
                     List(results, id: \.id) { item in

@@ -38,7 +38,8 @@ struct GeneralSettings: View {
                     LabeledContent {
                         HStack {
                             TextField("Interval in seconds", text: $draftSeconds)
-                                .labelsHidden().frame(width: 76).multilineTextAlignment(.trailing)
+                                .labelsHidden().textFieldStyle(FieldStyle(invalid: validSeconds == nil, alignment: .trailing))
+                                .frame(width: 76)
                                 .onSubmit(applyInterval)
                             Stepper("Adjust interval", value: seconds, in: 10...86_400, step: 5).labelsHidden()
                             Text("seconds")
@@ -230,6 +231,7 @@ struct TimeZoneSettings: View {
             }
             DisclosureGroup("What changes on my Mac?") {
                 Text("Calendar, reminders, alarms and scheduled tasks use the Mac's local time. Calendar has its own Time Zone Override. The region changes date, number and currency formats. Open browser tabs may need a reload.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } header: {
             Text("Connection time zone")
@@ -453,7 +455,10 @@ private struct SiteRuleEditor: View {
                 .frame(maxWidth: .infinity, alignment: .leading).padding()
             Form {
                 Section {
-                    TextField("Website", text: $rule.domain, prompt: Text("example.com"))
+                    LabeledContent("Website") {
+                        TextField("Website", text: $rule.domain, prompt: Text("example.com"))
+                            .labelsHidden().textFieldStyle(.field).frame(maxWidth: 280)
+                    }
                     if isNew, let host = m.lastSiteHost, normalizeDomain(rule.domain) != host {
                         Button("Use last tab: \(host)") { rule.domain = host }
                     }
@@ -467,7 +472,7 @@ private struct SiteRuleEditor: View {
                     }
                     HStack {
                         CountryPicker(title: pending.country.map { "\(Countries.flag($0)) \(Countries.name($0) ?? $0)" } ?? "Choose Country…") { pending.country = $0 }
-                        TextField("City", text: $pending.city, prompt: Text("City (optional)")).labelsHidden().textFieldStyle(.roundedBorder)
+                        TextField("City", text: $pending.city, prompt: Text("City (optional)")).labelsHidden().textFieldStyle(.field)
                         Button("Add") {
                             pending.add(to: &rule.locations)
                         }
@@ -591,7 +596,7 @@ struct ProtectionSettings: View {
                 DisclosureGroup("Recover a blocked connection") {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Unblock Now gives you two minutes to reconnect your VPN. Quitting Whereabouts normally lifts the block. If you force-quit it while blocked, run this command in Terminal.")
-                            .foregroundStyle(.secondary)
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         HStack(alignment: .top) {
                             Text(KillSwitch.manualUnblockCommand)
                                 .font(.system(.caption, design: .monospaced))
@@ -858,7 +863,7 @@ struct SensitiveAppSettings: View {
                         .font(.callout).foregroundStyle(.secondary)
                     HStack {
                         TextField("Public IPv4 address", text: $draftIP, prompt: Text("e.g. 203.0.113.10"))
-                            .labelsHidden().textFieldStyle(.roundedBorder).font(.body.monospacedDigit())
+                            .labelsHidden().textFieldStyle(FieldStyle(invalid: cleanIP == nil)).font(.body.monospacedDigit())
                             .frame(width: 195).onSubmit(saveIP)
                         if draftIP != m.settings.sensitiveAppIP {
                             Button(cleanIP == "" ? "Remove IP rule" : "Save IP", action: saveIP)
@@ -879,7 +884,7 @@ struct SensitiveAppSettings: View {
 
             DisclosureGroup("How app blocking works") {
                 Text("Reopen newly added apps to cover existing connections. While protection is on, quitting Whereabouts blocks the selected apps. A split-tunneled app can use a different public IP than the one Whereabouts checks.")
-                    .fixedSize(horizontal: false, vertical: true)
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)

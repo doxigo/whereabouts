@@ -135,7 +135,7 @@ private struct ProtectionTimelineView: View {
                     Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
                 }
                 HStack(spacing: 12) {
-                    TextField("Search events", text: $query).textFieldStyle(.roundedBorder)
+                    TextField("Search events", text: $query).textFieldStyle(.searchField)
                         .accessibilityLabel("Search timeline events")
                     Picker("Event type", selection: $category) {
                         Text("All events").tag("")

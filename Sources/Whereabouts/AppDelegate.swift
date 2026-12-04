@@ -310,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             tabs.tabStyle = .toolbar
             func tab<V: View>(_ title: String, _ symbol: String, _ view: V) {
                 let root = view.environment(monitor)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.field)
                     .toggleStyle(.switch)
                     .disclosureGroupStyle(InlineDisclosureStyle())
                 let host = NSHostingController(rootView: root)
