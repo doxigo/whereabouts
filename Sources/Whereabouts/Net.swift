@@ -31,10 +31,11 @@ func runSync(_ path: String, _ args: [String], timeout: TimeInterval) throws -> 
     }
     DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
     // Drain stderr concurrently so a chatty command can't fill a pipe and stall.
-    var errData = Data()
+    let errData = OSAllocatedUnfairLock(initialState: Data())
     let errDone = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
-        errData = err.fileHandleForReading.readDataToEndOfFile()
+        let bytes = err.fileHandleForReading.readDataToEndOfFile()
+        errData.withLock { $0 = bytes }
         errDone.signal()
     }
     let outData = out.fileHandleForReading.readDataToEndOfFile()
@@ -45,7 +46,7 @@ func runSync(_ path: String, _ args: [String], timeout: TimeInterval) throws -> 
     let stdout = String(decoding: outData, as: UTF8.self)
     guard process.terminationStatus == 0 else {
         throw ShellError(status: process.terminationStatus,
-                         output: String(decoding: errData, as: UTF8.self) + stdout)
+                         output: String(decoding: errData.withLock { $0 }, as: UTF8.self) + stdout)
     }
     return stdout
 }
@@ -63,27 +64,37 @@ func run(_ path: String, _ args: [String], timeout: TimeInterval = 5) async thro
 struct HTTPError: Error { let status: Int }
 
 private final class HTTPSOnly: NSObject, URLSessionTaskDelegate {
+    let allowRedirects: Bool
+    init(allowRedirects: Bool) { self.allowRedirects = allowRedirects }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(request.url?.scheme == "https" ? request : nil)
+        completionHandler(allowRedirects && request.url?.scheme == "https" ? request : nil)
     }
 }
 
 /// A fresh ephemeral session per request: a pooled keep-alive connection opened
 /// before a VPN switch would otherwise report the old exit.
-func fetchData(_ url: String, timeout: TimeInterval = 10) async throws -> Data {
+func fetchData(_ url: String, timeout: TimeInterval = 10, allowRedirects: Bool = true) async throws -> Data {
     guard let url = URL(string: url), url.scheme == "https" else { throw URLError(.secureConnectionFailed) }
     let config = URLSessionConfiguration.ephemeral
     config.timeoutIntervalForRequest = timeout
     config.timeoutIntervalForResource = timeout
     config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-    let session = URLSession(configuration: config, delegate: HTTPSOnly(), delegateQueue: nil)
+    let session = URLSession(configuration: config, delegate: HTTPSOnly(allowRedirects: allowRedirects), delegateQueue: nil)
     defer { session.finishTasksAndInvalidate() }
     var request = URLRequest(url: url)
     request.setValue("application/json", forHTTPHeaderField: "Accept")
-    let (data, response) = try await session.data(for: request)
+    let (bytes, response) = try await session.bytes(for: request)
     let status = (response as? HTTPURLResponse)?.statusCode ?? 0
     guard status == 200 else { throw HTTPError(status: status) }
+    let limit = 1_048_576
+    guard response.expectedContentLength <= limit else { throw URLError(.dataLengthExceedsMaximum) }
+    var data = Data()
+    for try await byte in bytes {
+        guard data.count < limit else { throw URLError(.dataLengthExceedsMaximum) }
+        data.append(byte)
+    }
     return data
 }
 
@@ -107,7 +118,7 @@ func tcpProbe(_ host: String, _ port: UInt16, timeout: TimeInterval) async -> In
         let connection = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
         let once = Once()
         let start = Date()
-        let finish: (Int?) -> Void = { result in
+        let finish: @Sendable (Int?) -> Void = { result in
             guard once.claim() else { return }
             connection.cancel()
             cont.resume(returning: result)
@@ -171,7 +182,7 @@ func stunAddress(_ host: String, _ port: UInt16, timeout: TimeInterval = 4) asyn
     let transaction = (0..<12).map { _ in UInt8.random(in: 0...255) }
     return await withCheckedContinuation { cont in
         let once = Once()
-        let finish: (String?) -> Void = { result in
+        let finish: @Sendable (String?) -> Void = { result in
             guard once.claim() else { return }
             connection.cancel()
             cont.resume(returning: result)
@@ -239,14 +250,16 @@ func canRouteIPv6() -> Bool {
 // MARK: - Geolocation providers
 
 /// In the order they're asked. The raw value is the name the timeline shows.
-enum Provider: String, CaseIterable {
-    case ipWho = "ipwho.is", ipApi = "ipapi.co", ipInfo = "ipinfo.io"
+enum Provider: String {
+    case ipWho = "ipwho.is", ipApi = "ipapi.co", ipInfo = "ipinfo.io", custom = "Custom HTTPS"
+    static let builtIns: [Self] = [.ipWho, .ipApi, .ipInfo]
 
     func fetch(_ ip: String) async throws -> Location {
         switch self {
         case .ipWho: try await fetchIpWho(ip)
         case .ipApi: try await fetchIpApi(ip)
         case .ipInfo: try await fetchIpInfo(ip)
+        case .custom: throw URLError(.badURL)
         }
     }
 }
@@ -307,13 +320,21 @@ func isIPAddress(_ text: String) -> Bool { IPv4Address(text) != nil || IPv6Addre
 
 let exitEchoHosts = ["api.ipify.org", "ipv4.icanhazip.com"]
 
-func lookupExit() async -> (Location, Provider)? {
+func lookupExit(settings: AppSettings, vpn: String? = nil) async -> (Location, Provider)? {
+    if !settings.customLookupURL.isEmpty {
+        guard let location = try? await customLocation(settings.customLookupURL) else { return nil }
+        return (location, .custom)
+    }
     // A fresh IP echo checks the route every time; cache only that exact IP's metadata.
     for host in exitEchoHosts {
         guard let data = try? await fetchData("https://\(host)", timeout: 5),
               let ip = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
               IPv4Address(ip) != nil else { continue }
-        return await exitMetadata(ip)
+        var rules = settings
+        if rules.automaticProfiles {
+            rules.activeProfileID = matchingProfile(rules.connectionProfiles, ip: ip, vpn: vpn)?.id
+        }
+        return await exitMetadata(ip, settings: rules)
     }
     return nil
 }
@@ -322,21 +343,31 @@ func lookupExit() async -> (Location, Provider)? {
 
 @MainActor func invalidateExitMetadata() { exitCache = nil }
 
-@MainActor private func exitMetadata(_ ip: String) async -> (Location, Provider)? {
-    if let hit = exitCache, hit.location.ip == ip, hit.at.timeIntervalSinceNow > -3600 { return (hit.location, hit.source) }
-    for source in Provider.allCases {
+@MainActor private func exitMetadata(_ ip: String, settings: AppSettings) async -> (Location, Provider)? {
+    func needsMoreMetadata(_ location: Location) -> Bool {
+        if settings.connectionProfilesEnabled, settings.activeProfile == nil { return false }
+        return evaluateLocation(location, settings).kind == .unknown
+    }
+    if let hit = exitCache, hit.location.ip == ip, hit.at.timeIntervalSinceNow > -3600,
+       !needsMoreMetadata(hit.location) { return (hit.location, hit.source) }
+    var partial: (Location, Provider)?
+    for source in Provider.builtIns {
         guard let location = try? await source.fetch(ip), location.ip == ip else { continue }
+        if needsMoreMetadata(location) {
+            if partial == nil { partial = (location, source) }
+            continue
+        }
         exitCache = (Date(), location, source)
         return (location, source)
     }
-    return nil
+    return partial
 }
 
 func confirmLocationViolation(_ primary: Location, source: Provider, reason: ViolationReason, settings: AppSettings) async -> Bool {
-    guard let ip = primary.ip else { return false }
+    guard source != .custom, let ip = primary.ip else { return false }
     // The first other provider to answer decides: one that's down or rate-limited is no opinion.
     var answer: Location?
-    for other in Provider.allCases where other != source && answer == nil { answer = try? await other.fetch(ip) }
+    for other in Provider.builtIns where other != source && answer == nil { answer = try? await other.fetch(ip) }
     guard let second = answer, second.ip == ip, second.countryCode == primary.countryCode else { return false }
     if reason == .isp {
         guard let isp = second.isp else { return false }
@@ -350,7 +381,6 @@ func confirmLocationViolation(_ primary: Location, source: Provider, reason: Vio
     return true
 }
 
-// ponytail: one entry per network ever looked up (a handful a day); prune if that ever matters.
 @MainActor private var geolocated: [String: (at: Date, location: Location)] = [:]
 
 /// The /24 (IPv4) or /48 (IPv6) an address sits in: one operator, one location. A public
@@ -368,7 +398,9 @@ func networkKey(_ ip: String) -> String {
     if let hit = geolocated[key], hit.at.timeIntervalSinceNow > -3600 { return hit.location }
     var location = try? await fetchIpWho(ip)
     if location == nil { location = try? await fetchIpApi(ip) }
-    if let location { geolocated[key] = (Date(), location) }
+    guard let location, location.ip == ip else { return nil }
+    if geolocated.count >= 256 { geolocated.removeAll(keepingCapacity: true) }
+    geolocated[key] = (Date(), location)
     return location
 }
 
@@ -403,18 +435,23 @@ private let vpnClients: [(prefixes: [String], name: String)] = [
     (["openvpn"], "OpenVPN"),
 ]
 
-/// The connected VPN's name. IP providers only flag "looks like a proxy", so this
-/// asks the machine: a connected network service first (system VPNs and
-/// NetworkExtension clients), then a known client process — but only while a
-/// tunnel really carries an IPv4, so an idle client is never reported as connected.
-func activeVpnName() async -> String? {
-    if let list = try? await run("/usr/sbin/scutil", ["--nc", "list"], timeout: 4) {
-        for line in list.split(separator: "\n") where line.contains("(Connected)") {
-            if let name = line.split(separator: "\"", omittingEmptySubsequences: false).dropFirst().first, !name.isEmpty {
-                return String(name)
-            }
-        }
+func uniqueVPNService(in list: String) -> String? {
+    let services = list.split(separator: "\n").compactMap { line -> String? in
+        let fields = line.split(separator: "\"", omittingEmptySubsequences: false)
+        guard fields.count >= 3, fields[0].contains("(Connected)"), !fields[1].isEmpty else { return nil }
+        return String(fields[1])
     }
+    return services.count == 1 ? services.first : nil
+}
+
+func connectedVPNService() async -> String? {
+    guard let list = try? await run("/usr/sbin/scutil", ["--nc", "list"], timeout: 4) else { return nil }
+    return uniqueVPNService(in: list)
+}
+
+// A process name is a display hint only. Automatic rules require the actual service.
+func activeVpnName(checkServices: Bool = true) async -> String? {
+    if checkServices, let service = await connectedVPNService() { return service }
     guard let tunnel = ipv4InterfaceNames().first(where: isTunnelInterface) else { return nil }
     if let ps = try? await run("/bin/ps", ["-Ac", "-o", "comm="], timeout: 4) {
         let processes = ps.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }

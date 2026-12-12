@@ -13,7 +13,9 @@ enum Privileged {
     /// The account name, if it's safe to write into a sudoers rule.
     static func sudoUser() -> String? {
         let user = NSUserName()
-        return user.allSatisfy({ $0.isLetter || $0.isNumber || "._-".contains($0) }) ? user : nil
+        guard !user.isEmpty, user != "ALL",
+              user.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }) else { return nil }
+        return user
     }
 
     /// Installs `helper` at `helperPath` (root:wheel 755) and `grants` at
@@ -21,27 +23,51 @@ enum Privileged {
     static func installScript(helperPath: String, helper: String, sudoersPath: String, grants: [String]) -> String {
         """
         #!/bin/bash
-        set -uo pipefail
-        SUDOERS_TMP="$(/usr/bin/mktemp)"
-        /bin/mkdir -p \(q(appDir)) || exit 1
-        /usr/sbin/chown root:wheel \(q(appDir))
-        /bin/chmod 755 \(q(appDir))
-        cat > \(q(helperPath)) <<'WA_HELPER_EOF'
+        set -euo pipefail
+        export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+        umask 077
+        APP_DIR=\(q(appDir))
+        HELPER=\(q(helperPath))
+        SUDOERS=\(q(sudoersPath))
+        SUDOERS_DIR=\(q((sudoersPath as NSString).deletingLastPathComponent))
+        for dir in "$APP_DIR" "$SUDOERS_DIR"; do
+          [ ! -L "$dir" ] || exit 1
+          if [ ! -e "$dir" ]; then /bin/mkdir -m 755 "$dir"; fi
+          [ -d "$dir" ] && [ "$(/usr/bin/stat -f %u "$dir")" = 0 ] || exit 1
+          mode=$(/usr/bin/stat -f %Lp "$dir")
+          (( (8#$mode & 022) == 0 )) || exit 1
+        done
+        for file in "$HELPER" "$SUDOERS"; do
+          [ ! -L "$file" ] && { [ ! -e "$file" ] || [ -f "$file" ]; } || exit 1
+        done
+        STAGE=$(/usr/bin/mktemp -d "$APP_DIR/.setup.XXXXXX")
+        SUDOERS_TMP=
+        cleanup() {
+          if [ -n "$SUDOERS_TMP" ]; then /bin/rm -f "$SUDOERS_TMP"; fi
+          /bin/rm -f "$STAGE/helper" "$STAGE/previous"
+          /bin/rmdir "$STAGE"
+        }
+        trap cleanup EXIT
+        SUDOERS_TMP=$(/usr/bin/mktemp "$SUDOERS.XXXXXX")
+        /bin/cat > "$STAGE/helper" <<'WA_HELPER_EOF'
         \(helper)
         WA_HELPER_EOF
-        /usr/sbin/chown root:wheel \(q(helperPath))
-        /bin/chmod 755 \(q(helperPath))
-        cat > "$SUDOERS_TMP" <<'WA_SUDOERS_EOF'
+        /bin/bash -n "$STAGE/helper"
+        /usr/sbin/chown root:wheel "$STAGE/helper"
+        /bin/chmod 755 "$STAGE/helper"
+        /bin/cat > "$SUDOERS_TMP" <<'WA_SUDOERS_EOF'
         \(grants.joined(separator: "\n"))
         WA_SUDOERS_EOF
-        if ! /usr/sbin/visudo -cf "$SUDOERS_TMP"; then
-          /bin/rm -f "$SUDOERS_TMP"
-          echo "Whereabouts: invalid sudoers syntax, aborting" >&2
-          exit 1
-        fi
         /usr/sbin/chown root:wheel "$SUDOERS_TMP"
         /bin/chmod 440 "$SUDOERS_TMP"
-        /bin/mv "$SUDOERS_TMP" \(q(sudoersPath))
+        /usr/sbin/visudo -cf "$SUDOERS_TMP"
+        if [ -f "$HELPER" ]; then /bin/ln "$HELPER" "$STAGE/previous"; fi
+        /bin/mv -f "$STAGE/helper" "$HELPER"
+        if ! /bin/mv -f "$SUDOERS_TMP" "$SUDOERS"; then
+          if [ -f "$STAGE/previous" ]; then /bin/mv -f "$STAGE/previous" "$HELPER"
+          else /bin/rm -f "$HELPER"; fi
+          exit 1
+        fi
         """
     }
 
@@ -55,7 +81,7 @@ enum Privileged {
     /// Runs a script once under a single admin-password prompt. The timeout covers the prompt too,
     /// so it leaves time to fetch a password from a password manager.
     @discardableResult static func run(_ script: String, prompt: String) async throws -> String {
-        try await Whereabouts.run("/usr/bin/osascript", ["-e", appleScript(script, prompt: prompt)], timeout: 300)
+        try await WhereaboutsCore.run("/usr/bin/osascript", ["-e", appleScript(script, prompt: prompt)], timeout: 300)
     }
 
     static func isUserCanceled(_ error: Error) -> Bool {

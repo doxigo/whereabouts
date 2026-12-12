@@ -9,6 +9,7 @@ struct StatusView: View {
             Form {
                 connectionSummary
                 killSwitchBanners
+                ProtectionDashboard()
                 warnings
                 let watching = m.settings.browserWatch && m.site.state != .disabled
                 let siteNeedsAttention = [.mismatch, .blocked, .unsupported].contains(m.site.state)
@@ -45,7 +46,16 @@ struct StatusView: View {
     }
 
     @ViewBuilder private var killSwitchBanners: some View {
-        if m.kill.active {
+        if m.kill.degraded {
+            Section {
+                Banner(color: .red, icon: "exclamationmark.shield.fill",
+                       text: "Firewall unverified. Internet traffic may still be getting through.") {
+                    if m.kill.active {
+                        Button("Unblock Network") { Task { await m.restoreConnection() } }
+                    }
+                }
+            }
+        } else if m.kill.active {
             // The location and site rows already show their violation messages.
             let reason = m.kill.reason.flatMap { $0 == m.geo.message || $0 == m.site.message ? nil : $0 }
             Section {
@@ -250,6 +260,7 @@ struct StatusView: View {
 
 extension Monitor {
     var connectionBadge: (tone: Tone, label: String) {
+        if kill.degraded { return (.error, "Firewall unverified") }
         switch statusMark(geo: geo.kind, site: site.state, blocked: kill.active, leaking: leaking) {
         case .blocked: return kill.held ? (.warning, "Network restricted") : (.error, "Internet blocked")
         case .refused: return (.error, geo.kind == .violation ? "Location rule violated" : "Website location mismatch")

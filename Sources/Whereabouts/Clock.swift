@@ -31,7 +31,7 @@ func clockText(_ style: MenuBarClock, home: TimeZone, mac: TimeZone, at date: Da
 /// The macOS clock can't be removed by any app. The closest is its analog face
 /// with the date off, which leaves a small icon; these are the same switches as
 /// System Settings › Control Center › Clock Options.
-enum SystemClock {
+@MainActor enum SystemClock {
     private static let prefs = UserDefaults(suiteName: "com.apple.menuextra.clock")
     private static let backupKey = "systemClockBackup"
     private static let keys = ["IsAnalog", "ShowDate", "ShowDayOfWeek"]

@@ -1,3 +1,4 @@
+@testable import WhereaboutsCore
 import AppFilterPolicy
 import Foundation
 
@@ -10,13 +11,17 @@ import Foundation
         let payload = root.appending(path: "payload")
         try fm.createDirectory(at: payload, withIntermediateDirectories: true)
         let candidate = payload.appending(path: "Whereabouts.app")
-        try fm.copyItem(at: Bundle.main.bundleURL, to: candidate)
+        try fm.copyItem(at: testedURL, to: candidate)
         let installed = root.appending(path: "Installed.app")
-        try fm.copyItem(at: Bundle.main.bundleURL, to: installed)
+        try fm.copyItem(at: testedURL, to: installed)
         let marker = installed.appending(path: "old-installation")
         try Data("old".utf8).write(to: marker)
 
-        let trust = try? UpdateTrust(app: Bundle.main.bundleURL)
+        guard let appVersion = testedApp.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
+            throw UpdateError.invalidRelease
+        }
+        let trust = try? UpdateTrust(app: testedURL)
+        if CommandLine.arguments.contains("--require-signed"), trust == nil { throw UpdateError.untrustedBuild }
         if let trust {
             try trust.validate(candidate)
             let disk = root.appending(path: "valid.dmg")
@@ -43,7 +48,8 @@ import Foundation
             _ = try await run("/usr/bin/hdiutil", ["create", "-srcfolder", payload.path, "-format", "UDZO", disk.path], timeout: 60)
             var rejected = false
             do { try await installDiskImage(disk, replacing: installed, version: appVersion, trust: trust) }
-            catch { rejected = true }
+            catch UpdateError.untrustedBuild { rejected = true }
+            catch UpdateError.wrongSigner { rejected = true }
             guard rejected else { throw UpdateError.invalidRelease }
             try trust.validate(installed)
             print("update selftest: ad-hoc replacement rejected; installed fixture remains intact")

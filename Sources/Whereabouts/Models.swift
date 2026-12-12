@@ -33,14 +33,14 @@ struct AlertPrefs: Codable, Equatable {
     var edgeLine = false
 }
 
-// The lenient decoders live in extensions so Swift still synthesizes the plain initializers.
+// Keep decoders in extensions so Swift still synthesizes the plain initializers.
 extension AlertPrefs {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        menuBarColor = c.get(.menuBarColor, menuBarColor)
-        notifications = c.get(.notifications, notifications)
-        sound = c.get(.sound, sound)
-        edgeLine = c.get(.edgeLine, edgeLine)
+        menuBarColor = try c.get(.menuBarColor, menuBarColor)
+        notifications = try c.get(.notifications, notifications)
+        sound = try c.get(.sound, sound)
+        edgeLine = try c.get(.edgeLine, edgeLine)
     }
 }
 
@@ -89,10 +89,10 @@ struct SiteRule: Codable, Equatable, Identifiable {
 extension SiteRule {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        domain = c.get(.domain, "")
-        locations = c.get(.locations, [])
-        edgeLine = c.get(.edgeLine, false)
-        killSwitch = c.get(.killSwitch, false)
+        domain = try c.get(.domain, "")
+        locations = try c.get(.locations, [])
+        edgeLine = try c.get(.edgeLine, false)
+        killSwitch = try c.get(.killSwitch, false)
     }
 }
 
@@ -113,6 +113,10 @@ struct AppSettings: Codable, Equatable {
     /// While the Mac sleeps, block all but the VPN and the app's lookups, until a check after waking passes.
     var holdOnWake = false
     var strictProtection = false
+    var privacyMode = false
+    var retentionDays = 0
+    var customLookupURL = ""
+    var automaticProfiles = false
     var protectionTimeline = false
     var connectionProfilesEnabled = false
     var connectionProfiles: [ConnectionProfile] = []
@@ -147,6 +151,9 @@ struct AppSettings: Codable, Equatable {
     var installUpdates = true
     /// Write each check to status.json, for Git IP Guard and other local tools.
     var shareStatus = true
+    var recordsHistory: Bool { !privacyMode }
+    var recordsTimeline: Bool { protectionTimeline && !privacyMode }
+    var sharesStatus: Bool { shareStatus && !privacyMode }
 
     /// A country or provider rule. Without one, every location passes.
     var hasLocationRules: Bool { connectionProfilesEnabled || !countries.isEmpty || (ispMode == .allowlist && !expectedIsps.isEmpty) }
@@ -156,6 +163,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     mutating func normalize() {
+        retentionDays = min(365, max(0, retentionDays))
         countries = countries.map { $0.uppercased() }
         // Kept as the host that gets probed, so "https://github.com" and "github.com" are one entry.
         var seenDomain = Set<String>()
@@ -191,54 +199,57 @@ struct AppSettings: Codable, Equatable {
 }
 
 extension AppSettings {
-    // Field by field, so one bad or missing key falls back alone instead of
-    // resetting everything.
+    // Older versions omit new keys. Invalid values must trigger recovery instead of disabling rules.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        ruleMode = c.get(.ruleMode, ruleMode)
-        countries = c.get(.countries, countries)
-        intervalMs = c.get(.intervalMs, intervalMs)
-        domains = c.get(.domains, domains)
-        siteRules = c.get(.siteRules, siteRules)
-        browserWatch = c.get(.browserWatch, browserWatch)
-        alerts = c.get(.alerts, alerts)
-        menuBarDisplay = c.get(.menuBarDisplay, menuBarDisplay)
-        menuBarClock = c.get(.menuBarClock, menuBarClock)
-        launchAtLogin = c.get(.launchAtLogin, launchAtLogin)
-        killSwitch = c.get(.killSwitch, killSwitch)
-        sensitiveAppIDs = c.get(.sensitiveAppIDs, sensitiveAppIDs)
-        sensitiveAppIP = c.get(.sensitiveAppIP, sensitiveAppIP)
-        holdOnWake = c.get(.holdOnWake, holdOnWake)
-        strictProtection = c.get(.strictProtection, strictProtection)
-        protectionTimeline = c.get(.protectionTimeline, protectionTimeline)
-        connectionProfilesEnabled = c.get(.connectionProfilesEnabled, connectionProfilesEnabled)
-        connectionProfiles = c.get(.connectionProfiles, connectionProfiles)
-        activeProfileID = c.get(.activeProfileID, activeProfileID)
-        ispMode = c.get(.ispMode, ispMode)
-        expectedIsps = c.get(.expectedIsps, expectedIsps)
-        alertOnIspChange = c.get(.alertOnIspChange, alertOnIspChange)
-        confirmViolations = c.get(.confirmViolations, confirmViolations)
-        ipv6Check = c.get(.ipv6Check, ipv6Check)
-        udpCheck = c.get(.udpCheck, udpCheck)
-        dnsCheck = c.get(.dnsCheck, dnsCheck)
-        matchTimeZone = c.get(.matchTimeZone, matchTimeZone)
-        homeTimeZone = c.get(.homeTimeZone, homeTimeZone)
-        homeRegion = c.get(.homeRegion, homeRegion)
-        followAlibi = c.get(.followAlibi, followAlibi)
-        homeTimeApps = c.get(.homeTimeApps, homeTimeApps)
-        warnTimeZone = c.get(.warnTimeZone, warnTimeZone)
-        warnAutomaticZone = c.get(.warnAutomaticZone, warnAutomaticZone)
-        warnRegion = c.get(.warnRegion, warnRegion)
-        warnComputerName = c.get(.warnComputerName, warnComputerName)
-        checkUpdates = c.get(.checkUpdates, checkUpdates)
-        installUpdates = c.get(.installUpdates, installUpdates)
-        shareStatus = c.get(.shareStatus, shareStatus)
+        ruleMode = try c.get(.ruleMode, ruleMode)
+        countries = try c.get(.countries, countries)
+        intervalMs = try c.get(.intervalMs, intervalMs)
+        domains = try c.get(.domains, domains)
+        siteRules = try c.get(.siteRules, siteRules)
+        browserWatch = try c.get(.browserWatch, browserWatch)
+        alerts = try c.get(.alerts, alerts)
+        menuBarDisplay = try c.get(.menuBarDisplay, menuBarDisplay)
+        menuBarClock = try c.get(.menuBarClock, menuBarClock)
+        launchAtLogin = try c.get(.launchAtLogin, launchAtLogin)
+        killSwitch = try c.get(.killSwitch, killSwitch)
+        sensitiveAppIDs = try c.get(.sensitiveAppIDs, sensitiveAppIDs)
+        sensitiveAppIP = try c.get(.sensitiveAppIP, sensitiveAppIP)
+        holdOnWake = try c.get(.holdOnWake, holdOnWake)
+        strictProtection = try c.get(.strictProtection, strictProtection)
+        privacyMode = try c.get(.privacyMode, privacyMode)
+        retentionDays = try c.get(.retentionDays, retentionDays)
+        customLookupURL = try c.get(.customLookupURL, customLookupURL)
+        automaticProfiles = try c.get(.automaticProfiles, automaticProfiles)
+        protectionTimeline = try c.get(.protectionTimeline, protectionTimeline)
+        connectionProfilesEnabled = try c.get(.connectionProfilesEnabled, connectionProfilesEnabled)
+        connectionProfiles = try c.get(.connectionProfiles, connectionProfiles)
+        activeProfileID = try c.get(.activeProfileID, activeProfileID)
+        ispMode = try c.get(.ispMode, ispMode)
+        expectedIsps = try c.get(.expectedIsps, expectedIsps)
+        alertOnIspChange = try c.get(.alertOnIspChange, alertOnIspChange)
+        confirmViolations = try c.get(.confirmViolations, confirmViolations)
+        ipv6Check = try c.get(.ipv6Check, ipv6Check)
+        udpCheck = try c.get(.udpCheck, udpCheck)
+        dnsCheck = try c.get(.dnsCheck, dnsCheck)
+        matchTimeZone = try c.get(.matchTimeZone, matchTimeZone)
+        homeTimeZone = try c.get(.homeTimeZone, homeTimeZone)
+        homeRegion = try c.get(.homeRegion, homeRegion)
+        followAlibi = try c.get(.followAlibi, followAlibi)
+        homeTimeApps = try c.get(.homeTimeApps, homeTimeApps)
+        warnTimeZone = try c.get(.warnTimeZone, warnTimeZone)
+        warnAutomaticZone = try c.get(.warnAutomaticZone, warnAutomaticZone)
+        warnRegion = try c.get(.warnRegion, warnRegion)
+        warnComputerName = try c.get(.warnComputerName, warnComputerName)
+        checkUpdates = try c.get(.checkUpdates, checkUpdates)
+        installUpdates = try c.get(.installUpdates, installUpdates)
+        shareStatus = try c.get(.shareStatus, shareStatus)
     }
 }
 
 extension KeyedDecodingContainer {
-    func get<T: Decodable>(_ key: Key, _ fallback: T) -> T {
-        (try? decodeIfPresent(T.self, forKey: key)) ?? fallback
+    func get<T: Decodable>(_ key: Key, _ fallback: T) throws -> T {
+        contains(key) ? try decode(T.self, forKey: key) : fallback
     }
 }
 
@@ -374,6 +385,7 @@ struct KillSwitchStatus {
     var reason: String?
     /// The setting is on but the installed helper is missing or outdated.
     var needsSetup = false
+    var degraded = false
     var error: String?
     /// The block is a hold for sleep, which lets VPN tunnels through until a check after waking passes.
     var held = false

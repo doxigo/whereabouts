@@ -29,9 +29,9 @@ The screenshots use made-up data from the app's demo mode (`--demo`). `Branding/
 - **ISP checks.** Keep an allowlist of expected ISPs, and get an alert when the ISP changes.
 - **Leak checks.** It also checks the quieter ways a location leaks: the IPv6 exit, the address UDP leaves from, and the DNS resolvers. UDP is what WebRTC uses, so its address is one any page can read. When it's another address in the same place, as happens when a proxy sends some connections out a second address, Whereabouts flags it without calling it a leak: the place is right, but a site sees two addresses for one visitor. A leak sends a notification, but it never engages the kill switch.
 - **Alerts.** Choose how a wrong location reaches you: a colored menu-bar item, a notification, a sound, a red line along the top of every screen. Turning the VPN off on purpose? **Pause for 1 Hour** in the menu holds the alerts and the kill switch.
-- **Kill switch.** Cuts internet traffic on a country or ISP violation, or on a per-site rule that asks for it. If you unblock by hand, you get two minutes to reconnect your VPN: if the location still isn't allowed then, it blocks again. It re-arms sooner once every check is clear. With **Confirm before blocking** on, a second lookup provider cross-checks each violation. If the two disagree, the kill switch waits for the next check to agree.
+- **Kill switch.** Cuts internet traffic on a country or ISP violation, or on a per-site rule that asks for it. If you unblock by hand, you get two minutes to reconnect your VPN: if the location still isn't allowed then, it blocks again. It re-arms sooner once every check is clear. With **Confirm before blocking** on and the default services, a second provider cross-checks location violations. If the two disagree, the kill switch waits for the next check to agree.
 - **Per-app kill switch.** In **Settings > Apps**, add sensitive apps and optionally pin the Mac's public IPv4 address. Enable app protection in a build with the signed network filter. Leave the Mac-wide kill switch off to block only selected apps. Local builds can save your list before signing. [Setup and limits](#per-app-protection)
-- **Hold the network during sleep.** Apps reconnect the moment the Mac wakes, often before the VPN does, and that first connection goes out over your own ISP. With this on (Settings › Protection, off by default, needs the kill switch), Whereabouts blocks traffic as the Mac goes to sleep and lifts the block once the first check after waking finds your location allowed. While it holds, only your VPN and Whereabouts' own lookups get through. See [the details](#holding-the-network-during-sleep).
+- **Hold the network during sleep.** Apps reconnect the moment the Mac wakes, often before the VPN does, and that first connection goes out over your own ISP. With this on (Settings > Protection, off by default, needs the kill switch), Whereabouts blocks traffic as the Mac goes to sleep and lifts the block once the first check after waking finds your location allowed. While it holds, only your VPN and Whereabouts' own lookups get through. See [the details](#holding-the-network-during-sleep).
 - **Computer name.** The router and every device on the network you join can see your Mac's name, VPN or not, and macOS names it after you by default (Alice's MacBook Pro). Whereabouts warns while the name includes yours, and Settings › Protection renames the Mac (and its `.local` name) after asking for your admin password once.
 - **Time zone, region and home clock.** Optionally moves the Mac to the IP exit's time zone and region, including when VPN detection is unavailable. A positively identified non-VPN connection restores the home settings; an unknown VPN flag does not. With **Follow Alibi's location** on too (off by default, and not recommended), a place in Alibi for all sites (Tokyo, say) moves the Mac to that place's time zone and region instead, so the Mac no longer matches your IP address; Off and Match my IP address in Alibi leave it to the connection. The menu-bar clock keeps showing your home time either way. No app can remove the macOS clock, so a setting shrinks it to its small analog face instead.
 - **Apps on home time.** Some apps should keep your own hours wherever the Mac is, like a chat app or a calendar. Add them in Settings › Time Zone and Whereabouts opens them with your home time zone in `TZ`, as `open --env TZ=<zone>` would. One that starts on another zone (from the Dock, a login item or its own updater) is quit and opened again on home time. Apple's own apps hide their environment, so one of those that's already running when Whereabouts starts is caught the next time it opens.
@@ -41,7 +41,7 @@ The screenshots use made-up data from the app's demo mode (`--demo`). `Branding/
 
 ### How Alibi hears about a new exit
 
-Each time Whereabouts starts, it registers itself with Chrome and Brave as a native messaging host named `com.doxigo.whereabouts`. It writes `com.doxigo.whereabouts.json` into `~/Library/Application Support/Google/Chrome/NativeMessagingHosts` and `~/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts`, for whichever of the two is installed. The manifest points at the app's own binary and admits only Alibi's pinned extension ID, `dhlpjjenplighmpbogjpmljbahbnjpfa`. Moving the app is fine: the next launch rewrites the path.
+Unless privacy mode is on, Whereabouts registers itself at launch with Chrome and Brave as a native messaging host named `com.doxigo.whereabouts`. It writes `com.doxigo.whereabouts.json` into `~/Library/Application Support/Google/Chrome/NativeMessagingHosts` and `~/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts`, for whichever of the two is installed. The manifest points at the app's own binary and admits only Alibi's pinned extension ID, `dhlpjjenplighmpbogjpmljbahbnjpfa`. Moving the app is fine: the next launch rewrites the path.
 
 When a check finds a new exit, the app writes its time zone, the country's most likely locale and its coordinates to `alibi.json` in `~/Library/Application Support/Whereabouts`. While Alibi has a cover on Match my IP address, or a place for all sites, Chrome keeps a copy of Whereabouts running in host mode (`Whereabouts chrome-extension://<id>/`). That copy sends Alibi the current exit, then each new one as soon as the file changes. It exits when Chrome hangs up or the app quits, and Alibi goes back to its own lookup.
 
@@ -49,9 +49,11 @@ The host also tells Alibi whether it takes Alibi's cover: while **Match time zon
 
 To set it up, open Whereabouts once, then load an Alibi version with the pinned ID (see Alibi's README) and choose **Match my IP address**. A Chrome Web Store copy of Alibi has a different ID, so it isn't admitted. For the Mac to follow a place you pick in Alibi, also turn on **Match time zone and region to my connection** and **Follow Alibi's location** in Settings › Time Zone. That needs an Alibi newer than 1.1.0. Older ones don't send their cover, so the Mac keeps following the connection.
 
+When browser monitoring is enabled and there are site rules, Whereabouts checks a supported browser when it becomes active. It suspends polling while other apps are in front. A companion can send `{"tabChanged":true}` on the existing native port after a tab switch or navigation. This only triggers a fresh local tab read. No URL is accepted from a notification. Older companions still work via the five-second foreground check. In the companion service worker, import [the optional listener](Scripts/alibi-tabs.mjs) and call `forwardTabChanges(port)` once for each native connection. The companion lives in a separate repository.
+
 ### Reading the current location from other tools
 
-After every location check, Whereabouts writes the result to `status.json` in `~/Library/Application Support/Whereabouts`, so local tools such as [git-ip-guard](https://github.com/doxigo/git-ip-guard) can use it instead of looking up the IP themselves. This is a stable interface: fields are only added, never renamed or removed.
+When sharing is enabled and privacy mode is off, Whereabouts writes the result to `status.json` in `~/Library/Application Support/Whereabouts`, so local tools such as [git-ip-guard](https://github.com/doxigo/git-ip-guard) can use it instead of looking up the IP themselves. This is a stable interface: fields are only added, never renamed or removed.
 
 ```json
 {"checkedAt":1761217200,"city":"Kista","country":"Sweden","countryCode":"SE","ip":"203.0.113.7","isVpn":true,"isp":"Example ISP","kind":"safe","pid":12345,"region":"Stockholm","version":1}
@@ -61,13 +63,15 @@ After every location check, Whereabouts writes the result to `status.json` in `~
 - `kind` is Whereabouts' own verdict: `safe`, `violation`, `unknown`, `offline` or `checking`. Tools can apply their own rules to the location instead.
 - `ip`, `countryCode`, `country`, `region`, `city`, `isp` and `isVpn` are left out when unknown, and always on `unknown`, `offline` and `checking`.
 
-The file is replaced atomically. When the network changes or the Mac wakes, it says `checking` right away, so it never reports an old route's location while a new check is under way. It's deleted when the app quits, or when **Share location with Git IP Guard** (Settings › Protection, on by default) is turned off. After a crash it stays, so treat it as current only if `pid` is still running and `checkedAt` is recent.
+The file is replaced atomically. When the network changes or the Mac wakes, it says `checking` right away, so it never reports an old route's location while a new check is under way. It's deleted when the app quits, or when **Share location with Git IP Guard** (Settings › Protection, on by default) is turned off. If a write fails, Whereabouts tries to remove the previous result and reports the error. After a crash the file can remain, so treat it as current only if `pid` is still running and `checkedAt` is recent.
 
 ### How the kill switch works
 
 It loads block rules into the macOS packet filter (`pf`), in the anchor `com.apple/100.Whereabouts`. Network interfaces are never touched, so Wi-Fi keeps its lease and the local network keeps working. Nothing persistent is written, so a reboot always restores traffic.
 
 `pf` needs root. Turning the kill switch on asks for your admin password once. It installs a root-owned helper in `/Library/Application Support/Whereabouts` and a sudoers rule at `/etc/sudoers.d/whereabouts-killswitch` that allows only that helper's own subcommands. Later blocks and unblocks run without a prompt. Turning the kill switch off lifts any active block and removes the helper and the sudoers rule.
+
+Helper version 7 distinguishes a failed operation from an active block, unverified rules and outstanding cleanup. Check **Settings > Protection** after upgrading. If setup is requested, update the helper before relying on it. Whereabouts serializes firewall changes and retries pending cleanup. The [Network Extension assessment](NETWORK-EXTENSION.md) describes the planned replacement and the tests required before retiring PF.
 
 ### Holding the network during sleep
 
@@ -92,23 +96,39 @@ The current app uses version 6 of the helper to verify firewall cleanup and reta
 
 ### Where lookups go
 
-Every location request uses HTTPS, including redirects. Each check reads the current IPv4 exit from `api.ipify.org`, with `ipv4.icanhazip.com` as a fallback. [ipwho.is](https://ipwho.is) geolocates that exact address, with [ipapi.co](https://ipapi.co) and then [ipinfo.io](https://ipinfo.io) as independent fallbacks. Location metadata is cached for that address for up to an hour to stay within the free providers' quotas; a new exit is looked up immediately. Disputed violations force a fresh metadata lookup on the next check. VPN names still come from macOS; the providers' free tiers do not supply VPN/proxy flags, so that field stays unknown.
+Every location request uses HTTPS, including redirects. By default each check reads the current IPv4 exit from `api.ipify.org`, with `ipv4.icanhazip.com` as a fallback. [ipwho.is](https://ipwho.is) geolocates that exact address, with [ipapi.co](https://ipapi.co) and then [ipinfo.io](https://ipinfo.io) as independent fallbacks. Location metadata is cached for that address for up to an hour to stay within the free providers' quotas; a new exit is looked up immediately. Disputed violations force a fresh metadata lookup on the next check. VPN names still come from macOS; the providers' free tiers do not supply VPN/proxy flags, so that field stays unknown.
 
-The IPv6 exit is read from `api6.ipify.org` or `ipv6.icanhazip.com`, then from the dual-stack `api64.ipify.org` or `icanhazip.com`, which a proxy on the way may reach over IPv6 even when the Mac has none. The UDP exit comes from the STUN servers `stun.l.google.com` and `stun.cloudflare.com`. When only IPv4 answers, the check shows **IPv6 unverified**. It shows **Not in use** only when macOS also reports that the current network path lacks IPv6. Probes that get no answer at all show **Unknown**, since an unanswered probe cannot establish that a leak is impossible. These diagnostics run separately from the location-check schedule.
+The IPv6 exit is read from `api6.ipify.org` or `ipv6.icanhazip.com`, then from the dual-stack `api64.ipify.org` or `icanhazip.com`, which a proxy on the way may reach over IPv6 even when the Mac has none. The UDP exit comes from the STUN servers `stun.l.google.com` and `stun.cloudflare.com`. When only IPv4 answers, the check shows **IPv6 unverified**. It shows **Not in use** only when macOS also reports that the current network path lacks IPv6. Probes that get no answer at all show **Unknown**, since an unanswered probe cannot establish that a leak is impossible. These diagnostics run on an independent 60-second schedule. A changed IPv4 result can trigger an earlier refresh.
 
 With **Check for updates** on (Settings › About), the app asks `api.github.com` once a day for the latest release. Automatic installation requires an update that satisfies the running app's signing requirement and uses the same signing certificate. Ad-hoc builds have no publisher identity to verify, so they offer a manual download instead. Certificate changes also require a manual installation.
 
 ### Optional protection settings
 
-All three features start disabled:
+**General > Custom location provider** accepts an HTTPS URL on port 443 with no credentials, query or fragment. The endpoint must return the caller's IPv4 location for a bare GET. For address metadata, the app appends `?ip=<address>` and requires the same IP in the response. Responses use the ipwho.is format.
+
+```json
+{"success":true,"ip":"192.0.2.1","country_code":"NO","city":"Oslo","connection":{"isp":"Example","asn":64500},"timezone":{"id":"Europe/Oslo"}}
+```
+
+This provider is trusted to describe the connection. Redirects and responses over 1 MiB are rejected. There is no fallback to public location providers. With confirmation enabled, a custom provider violation needs two matching results. Enabled IPv6, UDP, DNS, domain checks, update checks and TCP connectivity checks can still contact other services.
+
+**General > Privacy and storage** pauses recording and disables status and Alibi sharing in privacy mode. Checks continue. Existing activity remains until it expires or you clear it. Choose a retention period or keep the latest 200 history entries and 500 timeline events. Data lives in `~/Library/Application Support/Whereabouts`. Settings have a private backup. If both copies fail to load, repair them and reopen the app, or use **Reset Settings**. Monitoring waits for recovery.
+
+The following features start disabled.
 
 - **Protection > Strict protection mode** requires the kill switch. It restricts internet traffic when the app starts, after detected route changes, across sleep/wake, and while location checks are unavailable or unconfirmed. Unlike the sleep hold, its rules do not pass all tunnel traffic. HTTPS to verification endpoints, DNS to configured resolvers, local networks and numeric VPN server addresses explicitly configured for connecting or connected macOS VPN services remain reachable. An unrelated direct connection never adds an exception in strict mode. A missed location check immediately restricts the connection, even after an allowed result. An allowed check releases the restriction; a confirmed violation fully blocks the internet. **Unblock Now** provides the usual two-minute recovery window. Disabling strict mode removes its verification hold, but does not disable the normal kill switch.
-- **Protection > Record protection timeline** keeps the latest 500 route, check, rule and firewall events in `protection-timeline.json`. Events can contain IP addresses and checked domains. View or clear them in the same section. Turning recording off retains existing events and stops adding new ones.
-- **Location > Check against a connection profile** applies one selected named profile in addition to existing country, provider and site rules. Each profile requires an allowed country/city and an exact ASN match. Missing required city or ASN data is Unknown, not Allowed. Profiles remain saved when disabled.
+- **Protection > Record protection timeline** keeps the latest 500 route, check, rule and firewall events in `protection-timeline.sqlite`. The app imports the old JSON timeline and removes the original after a successful save. Events can contain IP addresses and checked domains. View or clear them in the same section. Turning recording off retains existing events and stops adding new ones.
+- **Location > Check against a connection profile** applies one selected named profile in addition to existing country, provider and site rules. Each profile requires an allowed country/city and an exact ASN match. Missing required ISP, city or ASN data makes a check unverified. Profiles remain saved when disabled.
+- **Location > Select automatically** matches a full connected macOS VPN service name (case-insensitive), a trusted public IPv4 address, or both. An IP match identifies an exit, which may be shared. All specified conditions must match. Zero or multiple matching profiles leave the connection unverified. Multiple active VPN services cannot identify a single service.
+- **Location > Simulate Rules** previews the location, site, firewall and per-app location decisions with synthetic inputs. It does not probe the network or change the firewall.
 
 Strict mode works while Whereabouts runs and reacts to observed route changes; it is not a boot-time network extension. Unknown VPN endpoints or encrypted DNS configurations can prevent verification through the restriction, requiring **Unblock Now**. Quitting normally or rebooting releases the firewall. Local networks and the listed exceptions remain accessible, so it is not per-application network isolation.
 
 ### Per-app protection
+
+**Status** and **Settings > Apps** show the Mac firewall, the filter's last acknowledgement, selected apps and the evidence behind the current decision. **Run Preflight** refreshes the location and enabled leak checks. It requires a passing rule, known ASN, a matching time zone and clear enabled diagnostics. A passing result is a snapshot.
+
+**Require continuous preflight** applies to all selected apps together. It caps the location interval at 60 seconds and refuses evidence older than 90 seconds. Protected launch requires the provisioned filter, an app that is fully quit, fresh passing checks and acknowledgement from the filter. Disabled leak checks do not contribute evidence. Normal app protection remains available without continuous preflight.
 
 Add the apps, set at least one country, ISP, connection-profile or exact IPv4 rule, then turn on **Block apps on untrusted connections**. Approve the extension and network filter when macOS asks. Reopen newly selected apps once so connections opened before selection pass through the filter. The Settings status shows when the running filter has applied the selection.
 
@@ -138,11 +158,7 @@ The kill switch state outranks every other state, and the all-clear glyph never 
 
 Download the latest `Whereabouts-<version>.dmg` from [Releases](https://github.com/doxigo/whereabouts/releases/latest), open it and drag **Whereabouts** to Applications. It needs an Apple silicon Mac on macOS 14 or later.
 
-Releases are signed ad hoc, not notarized, so macOS blocks the first launch. Open the app once, then go to **System Settings › Privacy & Security** and click **Open Anyway**. Or clear the quarantine flag yourself:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/Whereabouts.app
-```
+The [release workflow](RELEASING.md) requires Developer ID signatures and Apple notarization. Older releases may be ad hoc. Check the release notes and use a trusted signed build for per-app enforcement.
 
 ## Building
 
@@ -188,41 +204,39 @@ Every build embeds the filter inside `Whereabouts.app`. The standalone distribut
 
 ### Self-test
 
-The app has a built-in self-test for its rule logic (XCTest isn't part of Command Line Tools):
+Run `./build.sh` first. The separate test executable exercises the app's production logic and the embedded filter metadata. The shipping binary excludes test entry points and live test scripts.
 
 ```bash
-build/Whereabouts.app/Contents/MacOS/Whereabouts --selftest
+./Scripts/check.sh --selftest
 ```
 
 This also covers protection transitions with fake lookups and firewall commands: restart, re-arm, failed commands, overlapping requests, stale responses, and sleep/wake holds. It does not change the live firewall or put the Mac to sleep.
 
-To exercise update authentication and installation against disposable copies:
+Use disposable copies to check update authentication and installation.
 
 ```bash
-build/Whereabouts.app/Contents/MacOS/Whereabouts --update-selftest
+./Scripts/check.sh --update-selftest
 ```
 
-With a certificate-signed build, this creates and mounts a local disk image, verifies its signing identity, replaces a temporary app, and checks that an ad-hoc replacement is rejected without changing the installed fixture. An ad-hoc build tests rejection only, since automatic installation is unavailable. Neither mode replaces the app in Applications.
+With a certificate-signed build, this creates and mounts a local disk image, verifies its signing identity, replaces a temporary app, and checks that an ad-hoc replacement is rejected without changing the installed fixture. An ad-hoc build tests rejection only, since automatic installation is unavailable. Neither mode replaces the app in Applications. Add `--require-signed` to fail when the success path cannot run.
 
-`--network-selftest` runs one real location and leak-check cycle and prints timing, CPU time and peak memory, without IP addresses, saved settings, notifications or firewall changes. It requires an internet connection and is deliberately excluded from CI. It measures a check cycle, not battery drain or packet-filter enforcement.
+`./Scripts/check.sh --network-selftest` runs one real location and leak-check cycle and prints timing, CPU time and peak memory, without IP addresses, saved settings, notifications or firewall changes. It requires an internet connection and is deliberately excluded from CI. It measures a check cycle, not battery drain or packet-filter enforcement.
 
-`--firewall-selftest` requests administrator access and briefly interrupts internet traffic. It uses the production helper in a temporary PF anchor, checks working HTTPS and UDP DNS baselines against a full block and verification exceptions, then releases its own rules and PF token. An independent 40-second watchdog also releases them if the test stops. Existing PF connections are flushed, as they are during normal enforcement. IPv6 and application proxies need separate tests. Add `--dry-run` to print the script without running it.
+`./Scripts/check.sh --firewall-selftest` requests administrator access and briefly interrupts internet traffic. It uses the production helper in a temporary PF anchor, checks working HTTPS and UDP DNS baselines against a full block and verification exceptions, then releases its own rules and PF token. An independent 40-second watchdog also releases them if the test stops. Existing PF connections are flushed, as they are during normal enforcement. IPv6 and application proxies need separate tests. Add `--dry-run` to print the script without running it.
 
-`--sleep-selftest` requests administrator access, schedules one wake 40 seconds ahead and puts the Mac to sleep. Existing scheduled events are preserved. Inspect the protection timeline for the wake and a fresh location result afterward. This checks recovery with the current protection settings; it does not enable a disabled kill switch. Add `--dry-run` to inspect the script.
+`./Scripts/check.sh --sleep-selftest` requests administrator access, schedules one wake 40 seconds ahead and puts the Mac to sleep. Existing scheduled events are preserved. Inspect the protection timeline for the wake and a fresh location result afterward. This checks recovery with the current protection settings; it does not enable a disabled kill switch. Add `--dry-run` to inspect the script.
+
+Run `./Scripts/check.sh --storage-benchmark` to compare timeline persistence. It alternates 60 individual saves of 500 synthetic entries between the previous pretty-printed JSON writer and the current SQLite store, discards the initial fill, checks both final timelines and reports median milliseconds per save. It uses a temporary folder. This measures storage time only.
 
 For an unplugged runtime sample, use `python3 Scripts/measure-runtime.py --pid <main-app-pid> --seconds 600 --output build/runtime-check/measurement.json`. It records app CPU, terminated-child CPU, wakeups, memory and whole-Mac battery readings. Other apps and the independent browser messaging host are outside the app CPU measurement; battery drain cannot be attributed to Whereabouts alone.
+
+For a controlled filter comparison, run the same sustained transfer twice in a test app on an isolated Mac. Record one baseline without filtering and one with the provisioned filter enabled. Pass `--traffic-pid <test-app-pid>` to both runs and `--filter-pid <extension-pid>` to the second run. Keep the network, transfer, duration and other workloads fixed. Compare throughput, CPU and peak memory. The sampler reads existing traffic counters using `nettop` and creates no test traffic.
 
 The [Build workflow](.github/workflows/build.yml) runs `./build.sh` and the self-test on a macOS 26 runner for every push to main and every pull request, so a break shows up before a release.
 
 ### Releasing
 
-Pushing a version tag runs the [Release workflow](.github/workflows/release.yml) on a macOS 26 runner. It stamps the version from the tag into `Info.plist`, builds, runs the self-test, and publishes a GitHub release with the app on a disk image and generated notes:
-
-```bash
-git tag v1.1.0 && git push origin v1.1.0
-```
-
-To rebuild an existing tag's release, run the workflow from the Actions tab with that tag. It replaces the disk image on the release.
+The [release workflow](.github/workflows/release.yml) builds from a version tag, runs signed update tests, notarizes and staples the app and disk image, then publishes the image with a SHA-256 checksum. Missing credentials stop the release. See [RELEASING.md](RELEASING.md) for the protected GitHub environment, required certificates, profiles and API key.
 
 ## Regenerating the icon
 

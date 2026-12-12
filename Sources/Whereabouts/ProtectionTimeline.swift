@@ -51,7 +51,7 @@ struct TimelineLocation: Codable, Equatable {
 
 extension Monitor {
     func recordProtection(_ category: String, _ detail: String, location: TimelineLocation? = nil) {
-        guard settings.protectionTimeline, !Demo.enabled else { return }
+        guard settings.recordsTimeline, !Demo.enabled else { return }
         timeline.insert(ProtectionEvent(category: category, detail: detail, location: location), at: 0)
         if timeline.count > Store.maxTimeline { timeline.removeLast() }
         timelineWriter?.submit(timeline)
@@ -74,8 +74,15 @@ struct ProtectionTimelineSettings: View {
                 Text("Record protection timeline")
                 Text("Keep route changes, location checks, rule results and firewall actions on this Mac.")
             }
+            .disabled(m.settings.privacyMode)
+            if let error = m.timelineError {
+                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.error.textColor)
+            }
+            if m.settings.privacyMode {
+                Text("Privacy mode pauses recording.").foregroundStyle(.secondary)
+            }
             if m.timeline.isEmpty {
-                Text(m.settings.protectionTimeline ? "Waiting for the first event." : "No events recorded.")
+                Text(m.settings.recordsTimeline ? "Waiting for the first event." : "No events recorded.")
                     .foregroundStyle(.secondary)
             } else {
                 LabeledContent {
@@ -87,7 +94,7 @@ struct ProtectionTimelineSettings: View {
                 }
             }
         } header: { Text("Protection timeline") }
-        footer: { Footer("The latest 500 events stay on this Mac, including IP addresses and checked domains. Turning recording off keeps the saved events.") }
+        footer: { Footer("Up to 500 events stay on this Mac, including IP addresses and checked domains. Turning recording off keeps them until they expire or you clear them.") }
         .alert("Clear all recorded events?", isPresented: $confirmingClear) {
             Button("Cancel", role: .cancel) {}
             Button("Clear Events", role: .destructive) { m.clearTimeline() }
@@ -180,7 +187,7 @@ private struct ProtectionTimelineView: View {
                 Text("\(events.count) of \(m.timeline.count) events")
                 Text("· Newest first")
                 Spacer()
-                Text(m.settings.protectionTimeline ? "Recording on" : "Recording off")
+                Text(m.settings.recordsTimeline ? "Recording on" : "Recording off")
                 Text("· Times: \(m.systemTimeZone)")
             }
             .font(.caption).foregroundStyle(Color.primary.opacity(0.75)).padding(.horizontal, 20).padding(.vertical, 12)

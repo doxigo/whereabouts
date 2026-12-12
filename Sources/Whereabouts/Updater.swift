@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import AppFilterPolicy
 
 let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
 let repoURL = URL(string: "https://github.com/doxigo/whereabouts")!
@@ -112,7 +113,7 @@ func installDiskImage(_ file: URL, replacing app: URL, version: String, trust: U
     defer { _ = try? runSync("/usr/bin/hdiutil", ["detach", mount.path, "-force"], timeout: 30) }
 
     let new = mount.appending(path: "Whereabouts.app")
-    guard let bundle = Bundle(url: new), bundle.bundleIdentifier == Bundle.main.bundleIdentifier,
+    guard let bundle = Bundle(url: new), bundle.bundleIdentifier == AppFilter.hostID,
           bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String == version
     else { throw CocoaError(.fileReadCorruptFile) }
 

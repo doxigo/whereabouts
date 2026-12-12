@@ -4,6 +4,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -17,6 +18,7 @@ def entitlements(profile, bundle_id, team, host):
     capability = "content-filter-provider-systemextension"
     app_id = f"{team}.{bundle_id}"
     if (team not in profile["TeamIdentifier"] or granted.get("com.apple.application-identifier") != app_id
+            or granted.get("com.apple.developer.team-identifier", team) != team
             or capability not in granted.get(network_key, [])
             or profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)):
         raise SystemExit(f"Expected a current Developer ID content-filter profile for {bundle_id}.")
@@ -32,6 +34,23 @@ def entitlements(profile, bundle_id, team, host):
         values["com.apple.developer.system-extension.install"] = True
         values["com.apple.security.automation.apple-events"] = True
     return values
+
+
+def verify_distribution_signature(bundle, profile, bundle_id, team, rights):
+    requirement = (f'=anchor apple generic and identifier "{bundle_id}" and certificate leaf[subject.OU] = "{team}" '
+                   'and certificate 1[field.1.2.840.113635.100.6.2.6] exists '
+                   'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists')
+    subprocess.run(["codesign", "--verify", "--strict", "-R", requirement, str(bundle)], check=True)
+    with tempfile.TemporaryDirectory() as work:
+        prefix = Path(work) / "signer-"
+        subprocess.run(["codesign", "--display", f"--extract-certificates={prefix}", str(bundle)], check=True)
+        leaf = Path(f"{prefix}0").read_bytes()
+    if leaf not in profile["DeveloperCertificates"]:
+        raise SystemExit(f"The provisioning profile for {bundle_id} does not authorize the signing certificate.")
+    signed = plistlib.loads(subprocess.check_output(["codesign", "--display", "--xml", "--entitlements", "-", str(bundle)]))
+    if any(signed.get(key) != value for key, value in rights.items()):
+        raise SystemExit(f"The signed entitlements differ from the requested rights for {bundle_id}.")
+    return leaf
 
 
 def main():
@@ -59,6 +78,8 @@ def main():
     }
     profiles = {}
     if app_profile:
+        if host_id != "com.doxigo.Whereabouts":
+            raise SystemExit("The app identifier must match the network filter policy.")
         if not identity.startswith("Developer ID Application:"):
             raise SystemExit("Set SIGN_ID to a Developer ID Application identity for this build.")
         profiles = {app: load_profile(app_profile), extension: load_profile(filter_profile)}
@@ -70,6 +91,7 @@ def main():
         (host / "Info.plist").write_bytes(plistlib.dumps(host_info))
     (extension / "Contents/Info.plist").write_bytes(plistlib.dumps(filter_info))
 
+    signer = None
     for bundle, profile_path, bundle_id in ((extension, filter_profile, filter_id), (app, app_profile, host_id)):
         signing = ["codesign", "--force", "--sign", identity]
         if profiles:
@@ -80,10 +102,10 @@ def main():
             signing += ["--timestamp", "--options", "runtime", "--entitlements", str(rights_path)]
         subprocess.run([*signing, str(bundle)], check=True)
         if profiles:
-            prefix = app.parent / "signer-cert-"
-            subprocess.run(["codesign", "--display", "--extract-certificates", str(prefix), str(bundle)], check=True)
-            if Path(str(prefix) + "0").read_bytes() not in profiles[bundle]["DeveloperCertificates"]:
-                raise SystemExit(f"The provisioning profile for {bundle_id} does not authorize the signing certificate.")
+            leaf = verify_distribution_signature(bundle, profiles[bundle], bundle_id, team, rights)
+            if signer is not None and signer != leaf:
+                raise SystemExit("The app and filter use different signing certificates.")
+            signer = leaf
     subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
 
 

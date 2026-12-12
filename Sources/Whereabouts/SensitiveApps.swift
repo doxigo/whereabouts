@@ -22,6 +22,21 @@ func permitsSensitiveApps(_ kind: GeoKind, location: Location?, settings: AppSet
     return true
 }
 
+struct FilterReceipt {
+    let sequence: Int
+    let checkedAt: DispatchTime?
+    let deadline: DispatchTime?
+    let applied: Bool
+    let allowed: Bool
+    let receivedAt = Date()
+    let received = ContinuousClock.now
+
+    func confirms(_ check: DispatchTime?, since request: Int, now: DispatchTime = .now()) -> Bool {
+        guard sequence >= request, applied, allowed, let check, checkedAt == check, let deadline else { return false }
+        return now < deadline
+    }
+}
+
 @MainActor @Observable
 final class SensitiveApps: NSObject, @preconcurrency OSSystemExtensionRequestDelegate {
     let team = AppFilter.embeddedProvider(in: .main) == nil ? nil : AppFilter.signingTeam
@@ -30,17 +45,24 @@ final class SensitiveApps: NSObject, @preconcurrency OSSystemExtensionRequestDel
     private(set) var busy = false
     private(set) var status = ""
     private(set) var error: String?
+    private(set) var requirePreflight = false
+    private(set) var receipt: FilterReceipt?
+    private(set) var lastAcknowledgement: Date?
+    var preflighting = false
+    @ObservationIgnored private(set) var policyGeneration = 0
+    @ObservationIgnored private weak var monitor: Monitor?
     @ObservationIgnored private var activation: CheckedContinuation<Void, Error>?
     @ObservationIgnored private var connection: NSXPCConnection?
     @ObservationIgnored private var heartbeat: Task<Void, Never>?
     @ObservationIgnored private var preferencesObserver: NSObjectProtocol?
-    @ObservationIgnored private(set) var checkedAt: DispatchTime?
-    @ObservationIgnored private var lastReply: ContinuousClock.Instant?
+    private(set) var checkedAt: DispatchTime?
     @ObservationIgnored private var validUntil: DispatchTime?
     @ObservationIgnored private var sequence = 0
     @ObservationIgnored private var refreshPending = false
 
-    func start() async {
+    func start(monitor: Monitor) async {
+        self.monitor = monitor
+        requirePreflight = UserDefaults.standard.bool(forKey: "requireAppPreflight")
         guard team != nil else { return }
         preferencesObserver = NotificationCenter.default.addObserver(forName: .NEFilterConfigurationDidChange,
                                                                       object: nil, queue: .main) { [weak self] _ in
@@ -69,7 +91,18 @@ final class SensitiveApps: NSObject, @preconcurrency OSSystemExtensionRequestDel
             throw failure("Another Mac user manages this filter.")
         }
         let stored = config?["apps"] as? [String] ?? []
-        if stored != apps || enabled != manager.isEnabled { status = ""; lastReply = nil }
+        let changed = enabled != manager.isEnabled || stored != apps
+        if changed {
+            status = ""
+            receipt = nil
+            lastAcknowledgement = nil
+            policyGeneration += 1
+            if requirePreflight {
+                checkedAt = nil
+                validUntil = nil
+            }
+            sequence += 1
+        }
         apps = stored
         enabled = manager.isEnabled
         error = nil
@@ -85,6 +118,7 @@ final class SensitiveApps: NSObject, @preconcurrency OSSystemExtensionRequestDel
             }
             publish()
         } else { disconnect() }
+        if changed && requirePreflight { monitor?.preflightPolicyChanged() }
     }
 
     func configure(apps ids: [String], enabled on: Bool) async -> Bool {
@@ -128,19 +162,65 @@ final class SensitiveApps: NSObject, @preconcurrency OSSystemExtensionRequestDel
         publish()
     }
 
+    func setRequirePreflight(_ on: Bool) {
+        guard !Demo.enabled, monitor != nil, requirePreflight != on else { return }
+        requirePreflight = on
+        policyGeneration += 1
+        UserDefaults.standard.set(on, forKey: "requireAppPreflight")
+        approval(nil, interval: 0)
+        monitor?.preflightPolicyChanged()
+    }
+
+    func refreshPolicy() {
+        if enabled && requirePreflight { publish() }
+    }
+
+    private var approvalDeadline: DispatchTime? {
+        guard let validUntil, validUntil > .now() else { return nil }
+        guard requirePreflight else { return validUntil }
+        guard let monitor, monitor.preflightReport.passed, let deadline = monitor.preflightDeadline else { return nil }
+        return min(validUntil, deadline)
+    }
+
+    func canLaunch(_ id: String) -> Bool {
+        team != nil && enabled && requirePreflight && apps.contains(id) && error == nil && !busy
+    }
+
+    func confirmed(_ id: String, since request: Int = 0) -> Bool {
+        canLaunch(id) && approvalDeadline != nil && receipt?.confirms(checkedAt, since: request) == true
+    }
+
+    func requestConfirmation(for id: String) async -> Bool {
+        guard canLaunch(id), approvalDeadline != nil else { return false }
+        publish()
+        let request = sequence
+        let timeout = ContinuousClock.now + .seconds(3)
+        while canLaunch(id), ContinuousClock.now < timeout, !Task.isCancelled {
+            if let receipt, receipt.sequence >= request { return confirmed(id, since: request) }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+        }
+        return false
+    }
+
     private func disconnect() {
+        policyGeneration += 1
         heartbeat?.cancel()
         heartbeat = nil
         sequence += 1
         connection?.invalidate()
         connection = nil
-        lastReply = nil
+        receipt = nil
+        lastAcknowledgement = nil
         status = ""
     }
 
     private func publish() {
         guard enabled, heartbeat != nil, let team else { return }
-        if let lastReply, lastReply.duration(to: .now) >= .seconds(15) {
+        let deadline = approvalDeadline.map { min($0, .now() + AppFilterLease.maximumDuration) }
+        let check = deadline == nil ? nil : checkedAt
+        if let receipt, receipt.checkedAt != check || receipt.received.duration(to: .now) >= .seconds(15)
+            || (receipt.allowed && !receipt.confirms(check, since: 0)) {
+            self.receipt = nil
             status = "Waiting for confirmation from the network filter."
         }
         if connection == nil {
@@ -158,16 +238,19 @@ final class SensitiveApps: NSObject, @preconcurrency OSSystemExtensionRequestDel
                 guard let self, let client, self.connection === client else { return }
                 client.invalidate()
                 self.connection = nil
+                self.receipt = nil
                 self.status = "Filter unavailable. Waiting for macOS."
             }
         } as? AppFilterSession
-        let deadline = validUntil.map { min($0, .now() + AppFilterLease.maximumDuration) }
-        proxy?.verify(apps, checkedUptime: checkedAt?.uptimeNanoseconds ?? 0, expiresUptime: deadline?.uptimeNanoseconds ?? 0) { [weak self, weak client] applied, allowed in
+        proxy?.verify(apps, checkedUptime: check?.uptimeNanoseconds ?? 0, expiresUptime: deadline?.uptimeNanoseconds ?? 0) { [weak self, weak client] applied, allowed in
             Task { @MainActor in
                 guard let self, let client, self.connection === client, self.sequence == sent else { return }
-                self.lastReply = .now
+                let receipt = FilterReceipt(sequence: sent, checkedAt: check, deadline: deadline, applied: applied, allowed: allowed)
+                self.receipt = receipt
+                if applied { self.lastAcknowledgement = receipt.receivedAt }
                 self.status = !applied ? "Waiting for the filter to apply the app list."
-                    : allowed ? "Selected apps can connect." : "Selected apps are blocked."
+                    : !allowed ? "Selected apps are blocked."
+                    : receipt.confirms(self.checkedAt, since: sent) ? "Selected apps can connect." : "Waiting for the filter to confirm access."
             }
         }
     }
@@ -217,6 +300,6 @@ extension Monitor {
             guard !testing, !Demo.enabled, await sensitiveApps.configure(apps: selection, enabled: on) else { return }
         }
         update { $0.sensitiveAppIDs = selection }
-        if on { await checkGeo() }
+        if on && !sensitiveApps.requirePreflight { await checkGeo() }
     }
 }

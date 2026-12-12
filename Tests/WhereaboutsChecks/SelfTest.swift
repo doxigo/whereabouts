@@ -1,6 +1,7 @@
+@testable import WhereaboutsCore
 import Foundation
 
-/// `Whereabouts --selftest`: asserts on the pure rule logic. No XCTest needed (it isn't in Command Line Tools).
+/// `Scripts/check.sh`: asserts on the pure rule logic. No XCTest needed (it isn't in Command Line Tools).
 @MainActor func selfTest() async {
     var failures = 0
     var checks = 0
@@ -44,18 +45,14 @@ import Foundation
     dropped.isp = "Local Telecom"
     check(evaluateLocation(dropped, s).reason == .isp, "unexpected ISP is a violation")
     dropped.isp = nil
-    check(evaluateLocation(dropped, s).kind == .safe, "unknown ISP is never a violation")
+    check(evaluateLocation(dropped, s).kind == .unknown, "missing required ISP cannot establish safety")
     check(evaluateLocation(Location(), s).kind == .unknown, "no country is unknown")
 
-    // Unblock window
-    let wrong = GeoStatus(kind: .violation, location: exitLoc, message: "geo", confirmed: true)
-    var unconfirmed = wrong
-    unconfirmed.confirmed = false
-    let siteRule = SiteRule(domain: "bank.example", locations: [], killSwitch: true)
-    check(reblockReason(wrong, SiteWatchStatus()) == "geo", "still not allowed blocks again")
-    check(reblockReason(unconfirmed, SiteWatchStatus()) == nil, "unconfirmed waits for the next check")
-    check(reblockReason(GeoStatus(kind: .unknown), SiteWatchStatus(state: .mismatch, rule: siteRule, message: "site")) == "site", "site rule that cuts blocks again")
-    check(reblockReason(GeoStatus(kind: .safe), SiteWatchStatus(state: .mismatch, rule: SiteRule(domain: "x", locations: []), message: "site")) == nil, "site rule without cut doesn't")
+    await firewallTests { check($0, $1) }
+    await storageTests { check($0, $1) }
+    await preflightTests { check($0, $1) }
+    await monitoringTests { check($0, $1) }
+    await ruleSimulatorTests { check($0, $1) }
 
     // Settings normalization
     var n = AppSettings()
@@ -174,7 +171,7 @@ import Foundation
     check(KillSwitch.setupScript(user: "alice").contains("killswitch-helper.sh hold *"), "sudoers grant for the sleep hold")
     // The hold checks its own arguments before touching pf, so that runs unprivileged.
     let killPath = NSTemporaryDirectory() + "wa-selftest-kill.sh"
-    try? KillSwitch.helperScript.write(toFile: killPath, atomically: true, encoding: .utf8)
+    try? KillSwitch.helperScript.replacingOccurrences(of: "PFCTL=/sbin/pfctl", with: "PFCTL=/usr/bin/false").write(toFile: killPath, atomically: true, encoding: .utf8)
     func holdStatus(_ args: [String]) -> Int32 {
         do { _ = try runSync("/bin/bash", [killPath, "hold"] + args, timeout: 10); return 0 }
         catch let error as ShellError { return error.status }
@@ -253,7 +250,7 @@ import Foundation
     check(TimeZoneHelper.setupScript(user: "alice").contains("alice ALL=(root) NOPASSWD: /Library/Application\\ Support/Whereabouts/timezone-helper.sh *"), "tz sudoers grant")
     check(KillSwitch.teardownScript.contains("rmdir") && !KillSwitch.teardownScript.contains("rm -rf"), "kill switch teardown leaves the tz helper alone")
     let tzPath = NSTemporaryDirectory() + "wa-selftest-tz.sh"
-    try? TimeZoneHelper.helperScript.write(toFile: tzPath, atomically: true, encoding: .utf8)
+    try? TimeZoneHelper.helperScript.components(separatedBy: "/usr/sbin/systemsetup")[0].write(toFile: tzPath, atomically: true, encoding: .utf8)
     func tzStatus(_ zone: String) -> Int32 {
         do { _ = try runSync("/bin/bash", [tzPath, zone], timeout: 10); return 0 }
         catch let error as ShellError { return error.status }
@@ -268,13 +265,13 @@ import Foundation
     for bad in ["", "../../etc/passwd", "Europe", "Etc/UTC; rm -rf /", "Europe/../../etc/hosts"] {
         check(tzStatus(bad) == 2, "tz helper rejects \(bad.debugDescription)")
     }
-    // As a normal user a valid zone passes validation, then can't be applied (exit 3).
+    // The test fixture ends after validation.
     if getuid() != 0 {
         // Real two- and three-part names, taken from the system rather than hardcoded.
         let known = TimeZone.knownTimeZoneIdentifiers
         let named = [2, 3].compactMap { parts in known.first { $0.split(separator: "/").count == parts } }
         for good in named + ["UTC", "Etc/GMT+3"] {
-            check(tzStatus(good) != 2, "tz helper accepts \(good)")
+            check(tzStatus(good) == 0, "tz helper accepts \(good)")
         }
     }
     try? FileManager.default.removeItem(atPath: tzPath)

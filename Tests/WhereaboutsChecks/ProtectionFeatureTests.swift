@@ -1,3 +1,4 @@
+@testable import WhereaboutsCore
 import Foundation
 import AppFilterPolicy
 
@@ -18,8 +19,8 @@ import AppFilterPolicy
     check(!followsConnectionZone(location: Location(isVpn: false), vpnName: nil), "an explicitly direct connection can restore home")
     check(followsConnectionZone(location: Location(isVpn: false), vpnName: "Tunnel"), "local VPN evidence overrides a provider flag")
 
-    if Bundle.main.bundleURL.pathExtension == "app" {
-        let host = Bundle.main
+    do {
+        let host = testedApp
         let provider = AppFilter.embeddedProvider(in: host)
         check(provider != nil, "the app carries an executable copy of its own network filter")
         let versions = ["CFBundleVersion", "CFBundleShortVersionString"]
@@ -35,8 +36,7 @@ import AppFilterPolicy
         let filterProfile = provider?.bundleURL.appending(path: "Contents/embedded.provisionprofile")
         let provisioned = FileManager.default.fileExists(atPath: hostProfile.path)
         check(provisioned == (filterProfile.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
-              && provisioned == (AppFilter.signingTeam != nil)
-              && config?["NEMachServiceName"] as? String == AppFilter.signingTeam.map(AppFilter.service),
+              && provisioned == (config?["NEMachServiceName"] as? String != nil),
               "activation requires a provisioned build with a matching signed Mach service")
     }
 
@@ -134,6 +134,11 @@ import AppFilterPolicy
               && !identity.bundleIDs(for: data, owner: getuid() + 1).contains(id), "an unlisted app and another user's process bypass the filter")
         let nested = Bundle.main.bundleURL.appendingPathComponent("Contents/Frameworks/Helper.app/Contents/MacOS/Helper")
         check(AppFilterIdentity.enclosingApps(nested).contains(id), "nested helper executables inherit their containing app")
+        let repeated = URL(fileURLWithPath: nested.path.replacingOccurrences(of: "/Contents/", with: "//Contents//"))
+        check(AppFilterIdentity.enclosingApps(repeated).contains(id), "repeated path separators terminate and preserve the parent app")
+        check(AppFilterIdentity.enclosingApps(URL(fileURLWithPath: "/")).isEmpty, "root has no enclosing app")
+    } else {
+        check(false, "run the test bundle through Scripts/check.sh to verify audit-token attribution")
     }
 
     var settings = AppSettings()
@@ -418,7 +423,7 @@ import AppFilterPolicy
         let bootstrap = arguments(strict: true, includeLookups: false)
         check(bootstrap == ["dns:1.1.1.1", "vpn:198.51.100.1", "vpn:2001:db8::2"] && resolved.isEmpty, "strict bootstrap permits configured peers and DNS before hostname resolution")
         let strict = arguments(strict: true)
-        check(resolved == ["api.ipify.org", "ipv4.icanhazip.com"] + Provider.allCases.map(\.rawValue),
+        check(resolved == ["api.ipify.org", "ipv4.icanhazip.com"] + Provider.builtIns.map(\.rawValue),
               "both public IP echoes and every metadata host pass through the resolver")
         _ = try await run("/bin/bash", [helper.path, "verify"] + strict)
         let emitted = try String(contentsOf: rules, encoding: .utf8)

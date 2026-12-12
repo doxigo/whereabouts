@@ -46,6 +46,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if let tab = Demo.settingsTab { showSettingsTab(tab) }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard monitor.killInFlight || monitor.verificationTask != nil else { return .terminateNow }
+        Task {
+            await monitor.prepareFirewallForQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         // Quitting must never strand the user with their internet blocked.
         monitor.releaseKillSwitchOnQuit()
@@ -76,7 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     /// Re-runs `body` whenever any observed Monitor property it read changes.
-    private func observe(_ body: @escaping @MainActor () -> Void) {
+    private func observe(_ body: @escaping @MainActor @Sendable () -> Void) {
         withObservationTracking(body) { [weak self] in
             Task { @MainActor in self?.observe(body) }
         }
@@ -86,7 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func statusMark() -> (StampGlyph.Mark, NSColor) {
         let m = monitor
-        let mark = Whereabouts.statusMark(geo: m.geo.kind, site: m.site.state, blocked: m.kill.active, leaking: m.leaking)
+        if m.kill.degraded || m.settingsError != nil { return (.unknown, .systemRed) }
+        let mark = WhereaboutsCore.statusMark(geo: m.geo.kind, site: m.site.state, blocked: m.kill.active, leaking: m.leaking)
         switch mark {
         case .blocked, .refused: return (mark, .systemRed)
         case .leak: return (mark, .systemOrange)
@@ -122,7 +132,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func placeTitle() -> String {
         let m = monitor
         // While blocked every lookup fails, so "Offline" would hide the real reason.
-        if m.kill.active { return " Blocked" }
+        if m.kill.degraded { return " Unverified" }
+        if m.settingsError != nil { return " Settings" }
+        if m.kill.active { return m.kill.held ? " Restricted" : " Blocked" }
         if m.geo.kind == .offline { return " Offline" }
         guard let loc = m.geo.location, let code = loc.countryCode else { return "" }
         switch m.settings.menuBarDisplay {
@@ -169,8 +181,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let checked = m.geo.checkedAt.map { " · checked \($0.formatted(.relative(presentation: .named)))" } ?? ""
         return MenuHeader.Content(
             glyph: StampGlyph.image(mark, color: color),
-            title: m.kill.active ? "Internet blocked" : m.geo.kind == .offline ? "No connection" : m.geo.location?.cityPlace ?? "Location unknown",
-            detail: m.kill.active ? (m.kill.verifying ? "Verifying connection" : m.kill.held ? "Network held" : "Kill switch engaged") : m.geoBadge.label + checked,
+            title: m.kill.degraded ? "Firewall unverified" : m.settingsError != nil ? "Review settings" : m.kill.active ? (m.kill.held ? "Network restricted" : "Internet blocked") : m.geo.kind == .offline ? "No connection" : m.geo.location?.cityPlace ?? "Location unknown",
+            detail: m.kill.degraded ? "Open Status for details" : m.settingsError != nil ? "Open General settings" : m.kill.active ? (m.kill.verifying ? "Verifying connection" : m.kill.held ? "Network held" : "Kill switch engaged") : m.geoBadge.label + checked,
             issues: m.connectionIssues,
             status: m.kill.active ? [] : shortStatus(m.consistency))
     }
@@ -309,7 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let tabs = NSTabViewController()
             tabs.tabStyle = .toolbar
             func tab<V: View>(_ title: String, _ symbol: String, _ view: V) {
-                let root = view.environment(monitor)
+                let root = RecoveryAwareSettings(content: view).environment(monitor)
                     .textFieldStyle(.field)
                     .toggleStyle(.switch)
                     .disclosureGroupStyle(InlineDisclosureStyle())

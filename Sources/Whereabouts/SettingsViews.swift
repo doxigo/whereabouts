@@ -11,6 +11,19 @@ import UniformTypeIdentifiers
     return panel.urls.compactMap { Bundle(url: $0)?.bundleIdentifier }.filter { $0 != Bundle.main.bundleIdentifier }
 }
 
+struct RecoveryAwareSettings<Content: View>: View {
+    @Environment(Monitor.self) private var monitor
+    let content: Content
+
+    var body: some View {
+        if monitor.settingsNeedRecovery {
+            Form { PrivacySettings() }.formStyle(.grouped)
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - General
 
 func customIntervalSeconds(_ text: String) -> Int? {
@@ -61,6 +74,9 @@ struct GeneralSettings: View {
                     Text("Start monitoring automatically when you log in.")
                 }
             }
+
+            PrivacySettings()
+            LookupSettings()
 
             Section("Menu bar and appearance") {
                 Picker("Location label", selection: m.binding(\.menuBarDisplay)) {
@@ -171,6 +187,7 @@ struct LocationSettings: View {
             }
 
             ConnectionProfileSettings()
+            RuleSimulatorButton()
         }
         .formStyle(.grouped)
     }
@@ -534,8 +551,8 @@ struct ProtectionSettings: View {
                     LabeledContent {
                         Button("Unblock Now") { Task { await m.restoreConnection() } }
                     } label: {
-                        Text(m.kill.held ? "Internet access is restricted" : "Internet is blocked")
-                        Text(m.kill.reason ?? "Traffic is currently blocked by the kill switch.")
+                        Text(m.kill.degraded ? "Firewall state unverified" : m.kill.held ? "Internet access is restricted" : "Internet is blocked")
+                        Text(m.kill.degraded ? "Check the firewall error below before relying on protection." : m.kill.reason ?? "Traffic is currently blocked by the kill switch.")
                     }
                 }
                 if let until = m.pausedUntil {
@@ -631,7 +648,7 @@ struct ProtectionSettings: View {
                 Toggle(isOn: m.binding(\.shareStatus)) {
                     Text("Share location with Git IP Guard")
                     Text(!StatusFile.gitIpGuardInstalled ? "Git IP Guard isn't installed. It's a free command-line tool that stops git from reaching your remotes while your IP is in a sanctioned country."
-                         : m.settings.shareStatus ? "Git IP Guard is installed and checks git against this location, with no IP lookup of its own."
+                         : m.settings.privacyMode ? "Sharing is paused in privacy mode." : m.settings.shareStatus ? "Git IP Guard is installed and checks git against this location, with no IP lookup of its own."
                          : "Git IP Guard is installed and looks up your IP itself before git connects.")
                 }
                 if !StatusFile.gitIpGuardInstalled {
@@ -807,10 +824,7 @@ struct SensitiveAppSettings: View {
                         Text("Block apps on untrusted connections").font(.headline)
                         Text(filterDetail)
                     }
-                    .disabled(m.sensitiveApps.busy || Demo.enabled || (m.selectedSensitiveApps.isEmpty && !m.sensitiveApps.enabled))
-                    if let error = m.sensitiveApps.error {
-                        Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.error.textColor)
-                    }
+                    .disabled(m.sensitiveApps.busy || m.sensitiveApps.preflighting || Demo.enabled || (m.selectedSensitiveApps.isEmpty && !m.sensitiveApps.enabled))
                 }
                 if m.settings.killSwitch {
                     LabeledContent("The Mac-wide kill switch is on.") {
@@ -819,36 +833,11 @@ struct SensitiveAppSettings: View {
                 }
             }
 
-            Section("Selected apps") {
-                ForEach(m.selectedSensitiveApps, id: \.self) { id in
-                    let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
-                    let name = url?.deletingPathExtension().lastPathComponent ?? id
-                    let turnsOff = m.sensitiveApps.enabled && m.selectedSensitiveApps.count == 1
-                    HStack(spacing: 10) {
-                        if let url {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable()
-                                .frame(width: 24, height: 24).accessibilityHidden(true)
-                        }
-                        Text(name)
-                        Spacer()
-                        Button(turnsOff ? "Remove and Turn Off" : "Remove") {
-                            Task { await m.setSensitiveApps(m.selectedSensitiveApps.filter { $0 != id }, enabled: m.sensitiveApps.enabled) }
-                        }
-                        .accessibilityLabel(turnsOff ? "Remove \(name) and turn off app protection" : "Remove \(name)")
-                    }
-                }
-                HStack {
-                    Button("Add Apps…", systemImage: "plus") {
-                        let ids = pickApplications()
-                        guard !ids.isEmpty else { return }
-                        Task { await m.setSensitiveApps(m.selectedSensitiveApps + ids, enabled: m.sensitiveApps.enabled) }
-                    }
-                    if m.selectedSensitiveApps.isEmpty {
-                        Text("Choose the apps you want to protect.").foregroundStyle(.secondary)
-                    }
-                }
+            ProtectionDashboard {
+                let ids = pickApplications()
+                guard !ids.isEmpty else { return }
+                Task { await m.setSensitiveApps(m.selectedSensitiveApps + ids, enabled: m.sensitiveApps.enabled) }
             }
-            .disabled(m.sensitiveApps.busy)
 
             Section("Connection rules") {
                 LabeledContent {

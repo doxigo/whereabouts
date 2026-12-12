@@ -5,8 +5,24 @@ struct ConnectionProfile: Codable, Equatable, Identifiable {
     var name = ""
     var locations: [SiteLocation] = []
     var asns: [Int] = []
+    var vpnService: String?
+    var trustedIPv4: String?
 
     var isComplete: Bool { !name.isEmpty && !locations.isEmpty && !asns.isEmpty }
+}
+
+func matchingProfile(_ profiles: [ConnectionProfile], ip: String?, vpn: String?) -> ConnectionProfile? {
+    let matches = profiles.filter { profile in
+        guard profile.isComplete, profile.vpnService != nil || profile.trustedIPv4 != nil else { return false }
+        if let service = profile.vpnService {
+            guard !service.isEmpty, let vpn, service.caseInsensitiveCompare(vpn) == .orderedSame else { return false }
+        }
+        if let address = profile.trustedIPv4 {
+            guard !address.isEmpty, normalizedAppIP(address) == ip, ip != nil else { return false }
+        }
+        return true
+    }
+    return matches.count == 1 ? matches.first : nil
 }
 
 func normalizedLocations(_ locations: [SiteLocation]) -> [SiteLocation] {
@@ -61,13 +77,18 @@ struct ConnectionProfileSettings: View {
                 Text("Require both a matching location and an allowed network number (ASN).")
             }
             if m.settings.connectionProfilesEnabled {
-                if !m.settings.connectionProfiles.isEmpty {
+                Toggle("Select automatically", isOn: m.binding(\.automaticProfiles))
+                if m.settings.automaticProfiles {
+                    LabeledContent("Matched profile", value: m.effectiveSettings.activeProfile?.name ?? "No unique match")
+                    Text("Add a VPN service or trusted public IPv4 when editing a profile. All supplied conditions must match exactly one profile. Otherwise the connection is unverified.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if !m.settings.connectionProfiles.isEmpty {
                     Picker("Active profile", selection: m.binding(\.activeProfileID)) {
                         Text("Choose a profile").tag(Optional<UUID>.none)
                         ForEach(m.settings.connectionProfiles) { Text($0.name).tag(Optional($0.id)) }
                     }
                 }
-                if m.settings.activeProfile == nil {
+                if !m.settings.automaticProfiles && m.settings.activeProfile == nil {
                     Text(m.settings.connectionProfiles.isEmpty ? "Add a profile to verify this connection. Its status is unknown until a profile is active." : "Choose an active profile to verify this connection.")
                         .foregroundStyle(Tone.warning.textColor)
                 }
@@ -111,10 +132,12 @@ private struct ConnectionProfileEditor: View {
     let onSave: (ConnectionProfile) -> Void
     @State private var pending = PendingSiteLocation()
     @State private var asns = ""
+    @State private var service = ""
+    @State private var trusted = ""
 
     private var locations: [SiteLocation] { normalizedLocations(pending.appending(to: profile.locations)) }
     private var valid: Bool {
-        !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !locations.isEmpty && parseASNs(asns) != nil
+        !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !locations.isEmpty && parseASNs(asns) != nil && normalizedAppIP(trusted) != nil
     }
 
     var body: some View {
@@ -142,6 +165,15 @@ private struct ConnectionProfileEditor: View {
                 if !asns.isEmpty && parseASNs(asns) == nil {
                     Text("Enter valid AS numbers from 1 to 4294967295.").foregroundStyle(Tone.error.textColor)
                 }
+                Section("Automatic selection (optional)") {
+                    TextField("Connected macOS VPN service", text: $service).textFieldStyle(.field)
+                    TextField("Trusted public IPv4", text: $trusted).textFieldStyle(FieldStyle(invalid: normalizedAppIP(trusted) == nil))
+                    if normalizedAppIP(trusted) == nil {
+                        Text("Enter one IPv4 address or leave it empty.").foregroundStyle(Tone.error.textColor)
+                    }
+                    Text("Use the service name in macOS VPN settings. A running VPN app alone does not count.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let location = m.geo.location, let code = location.countryCode, let asn = location.asn {
                     Button("Replace With Current Location and ASN") {
                         profile.locations = [SiteLocation(countryCode: code, country: location.country ?? code, city: location.city)]
@@ -158,12 +190,20 @@ private struct ConnectionProfileEditor: View {
                     profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     profile.locations = locations
                     profile.asns = parseASNs(asns) ?? []
+                    let name = service.trimmingCharacters(in: .whitespacesAndNewlines)
+                    profile.vpnService = name.isEmpty ? nil : name
+                    let address = normalizedAppIP(trusted)
+                    profile.trustedIPv4 = address == "" ? nil : address
                     onSave(profile)
                     dismiss()
                 }.disabled(!valid).keyboardShortcut(.defaultAction)
             }
         }
-        .padding().frame(width: 520, height: 440)
-        .onAppear { asns = profile.asns.map { "AS\($0)" }.joined(separator: ", ") }
+        .padding().frame(width: 540, height: 550)
+        .onAppear {
+            asns = profile.asns.map { "AS\($0)" }.joined(separator: ", ")
+            trusted = profile.trustedIPv4 ?? ""
+            service = profile.vpnService ?? ""
+        }
     }
 }

@@ -77,6 +77,12 @@ func nativeMessage(_ json: Data) -> Data { withUnsafeBytes(of: UInt32(json.count
 
 enum AlibiHost {
     static let name = "com.doxigo.whereabouts"
+    static let tabChanged = Notification.Name("com.doxigo.whereabouts.tabChanged")
+
+    static func isTabHint(_ data: Data) -> Bool {
+        guard data.count <= 128, let message = try? JSONDecoder().decode([String: Bool].self, from: data) else { return false }
+        return message == ["tabChanged": true]
+    }
     /// Alibi's ID wherever it's loaded from, pinned by the `key` in its manifest.json.
     static let origin = "chrome-extension://dhlpjjenplighmpbogjpmljbahbnjpfa/"
     static let exitURL = Store.dir.appendingPathComponent("alibi.json")
@@ -91,6 +97,18 @@ enum AlibiHost {
     private struct Exit: Codable, Equatable { var pid: Int32; var cover: AlibiCover?; var system: String? }
     @MainActor private static var current = Exit(pid: getpid())
     @MainActor private static var written: Exit?
+    @MainActor private static var sharing = true
+
+    @MainActor static func setSharing(_ enabled: Bool) -> String? {
+        sharing = enabled
+        if !enabled && !Demo.enabled {
+            current = Exit(pid: getpid())
+            written = nil
+            do { try Store.removeFile(exitURL) }
+            catch { return "Could not remove the shared Alibi location. Check the settings folder permissions." }
+        }
+        return nil
+    }
 
     /// Registers this copy as the host with Chrome and Brave. Runs at every launch, so a moved app re-registers.
     static func install() {
@@ -133,9 +151,9 @@ enum AlibiHost {
     }
 
     @MainActor private static func write() {
-        guard !Demo.enabled, current != written, let data = try? JSONEncoder().encode(current) else { return }
+        guard sharing, !Demo.enabled, current != written, let data = try? JSONEncoder().encode(current) else { return }
         try? FileManager.default.createDirectory(at: Store.dir, withIntermediateDirectories: true)
-        if (try? data.write(to: exitURL, options: .atomic)) != nil { written = current }
+        if (try? Store.writePrivate(data, to: exitURL)) != nil { written = current }
     }
 
     /// Alibi's place for all sites, from the hosts of the browsers running now (pickWish); nil when none
@@ -168,7 +186,7 @@ enum AlibiHost {
     static func followsAlibi() -> Bool {
         guard let data = try? Data(contentsOf: Store.settingsURL),
               let settings = try? JSONDecoder().decode(AppSettings.self, from: data) else { return false }
-        return settings.matchTimeZone && settings.followAlibi
+        return !settings.privacyMode && settings.matchTimeZone && settings.followAlibi
     }
 
     /// The zone the app holds the Mac on, as `{"system": "…"}`, or `{"system": null}` for none.
@@ -195,7 +213,7 @@ enum AlibiHost {
         let mine = wishURL(pid: getpid())
         // Every way out takes this host's cover with it, so the Mac never stays on a place that a
         // closed browser, or a removed Alibi, asked for.
-        func leave() -> Never {
+        @Sendable func leave() -> Never {
             try? FileManager.default.removeItem(at: mine)
             Darwin.exit(0)
         }
@@ -232,10 +250,14 @@ enum AlibiHost {
                 }
                 let body = input.readData(ofLength: left)
                 guard body.count == left else { leave() }
+                if isTabHint(body) {
+                    DistributedNotificationCenter.default().postNotificationName(tabChanged, object: nil, userInfo: nil, deliverImmediately: true)
+                    continue
+                }
                 if let wish = alibiWish(fromMessage: body), followsAlibi(),
                    let data = try? JSONEncoder().encode(AlibiHeard(pid: getpid(), heard: Date(), cover: wish)) {
                     try? FileManager.default.createDirectory(at: Store.dir, withIntermediateDirectories: true)
-                    try? data.write(to: mine, options: .atomic)
+                    try? Store.writePrivate(data, to: mine)
                 }
             }
         }
@@ -246,6 +268,10 @@ enum AlibiHost {
         var appQuit: DispatchSourceProcess?
         func send() {
             // With the app not running there's nothing current to say. Hanging up hands Alibi back to its own lookup.
+            if FileManager.default.fileExists(atPath: Store.settingsURL.path) {
+                guard let preferences = try? Data(contentsOf: Store.settingsURL),
+                      let saved = try? JSONDecoder().decode(AppSettings.self, from: preferences), !saved.privacyMode else { leave() }
+            }
             guard let data = try? Data(contentsOf: exitURL), let exit = try? JSONDecoder().decode(Exit.self, from: data),
                   kill(exit.pid, 0) == 0 else { leave() }
             if appQuit == nil {

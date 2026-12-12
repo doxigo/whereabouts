@@ -1,3 +1,4 @@
+@testable import WhereaboutsCore
 import Foundation
 
 @MainActor func regressionTests(_ check: (Bool, String) -> Void) async {
@@ -187,6 +188,9 @@ import Foundation
 
 @MainActor func networkSmokeTest() async {
     let monitor = Monitor(settings: AppSettings(), history: [], testing: true)
+    monitor.lookup = nil
+    monitor.leakProbe = nil
+    monitor.reachability = { await anyReachable() }
     let start = Date()
     let geo = await monitor.checkGeo()
     let lookupSeconds = Date().timeIntervalSince(start)

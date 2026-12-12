@@ -1,73 +1,80 @@
 name: Release
 
-# Push a version tag to build, self-test and publish a release:
-#   git tag v1.1.0 && git push origin v1.1.0
-# Or rebuild an existing tag's release from the Actions tab (Run workflow).
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing tag to rebuild, e.g. v1.0.0
-        required: true
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
+  package:
     runs-on: macos-26
-    env:
-      TAG: ${{ inputs.tag || github.ref_name }}
+    environment: release
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.image.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v7
+      - name: Require a version tag
+        run: |
+          [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "A version tag is required. Run gh workflow run release.yml --ref vX.Y.Z."
+            exit 1
+          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - name: Sign, test and notarize
+        env:
+          SIGN_ID: ${{ vars.SIGN_ID }}
+          NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ vars.NOTARY_ISSUER_ID }}
+          DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          APP_PROFILE_BASE64: ${{ secrets.APP_PROFILE_BASE64 }}
+          FILTER_PROFILE_BASE64: ${{ secrets.FILTER_PROFILE_BASE64 }}
+          NOTARY_KEY_BASE64: ${{ secrets.NOTARY_KEY_BASE64 }}
+        run: bash Scripts/release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: image
+        with:
+          name: notarized-image-${{ github.run_attempt }}
+          path: |
+            build/distribution/*.dmg
+            build/distribution/*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
-      - name: Stamp the version from the tag
-        run: |
-          plutil -replace CFBundleShortVersionString -string "${TAG#v}" Resources/Info.plist
-          plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" Resources/Info.plist
-
-      # No signing identity on the runner, so build.sh signs ad hoc.
-      - run: ./build.sh
-
-      - name: Self-test
-        run: build/Whereabouts.app/Contents/MacOS/Whereabouts --selftest
-      - name: Update trust tests
-        run: build/Whereabouts.app/Contents/MacOS/Whereabouts --update-selftest
-
-      # A disk image is how a Mac app ships as one file: it opens to the app
-      # beside an Applications shortcut to drag it onto.
-      - name: Package
-        run: |
-          mkdir dmg
-          ditto build/Whereabouts.app dmg/Whereabouts.app
-          ln -s /Applications dmg/Applications
-          # ponytail: hdiutil on hosted runners sometimes fails with "Resource busy"; a retry clears it.
-          for attempt in 1 2 3; do
-            hdiutil create -volname Whereabouts -srcfolder dmg -format UDZO "Whereabouts-${TAG#v}.dmg" && break
-            sleep 5
-          done
-          test -f "Whereabouts-${TAG#v}.dmg"
-
-      - name: Publish
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact-id }}
+          merge-multiple: true
+      - name: Publish verified image
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "Whereabouts-${TAG#v}.dmg" --clobber
-            exit 0
+          tag="$GITHUB_REF_NAME"
+          image="Whereabouts-${tag#v}.dmg"
+          sha256sum --strict -c "$image.sha256"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$image" "$image.sha256" --clobber
+          else
+            gh release create "$tag" "$image" "$image.sha256" --verify-tag \
+              --title "Whereabouts ${tag#v}" --generate-notes \
+              --notes "For Apple silicon Macs on macOS 14 or later. Open the signed, notarized disk image and drag **Whereabouts** to Applications."
           fi
-          gh release create "$TAG" "Whereabouts-${TAG#v}.dmg" \
-            --title "Whereabouts ${TAG#v}" --generate-notes --notes "$(cat <<'EOF'
-          For Apple silicon Macs on macOS 14 or later. Open the disk image and drag **Whereabouts** to Applications.
-
-          The app is signed ad hoc, not notarized, so macOS blocks the first launch. Open it once, then go to **System Settings › Privacy & Security** and click **Open Anyway**. Or run:
-
-          ```bash
-          xattr -dr com.apple.quarantine /Applications/Whereabouts.app
-          ```
-          EOF
-          )"

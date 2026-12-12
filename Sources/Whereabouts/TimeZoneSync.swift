@@ -113,7 +113,7 @@ extension Monitor {
 
     /// Toggled from Settings. Turning it on asks for the admin password once.
     func setMatchTimeZone(_ on: Bool) async {
-        guard on != settings.matchTimeZone else { return }
+        guard !settingsNeedRecovery, on != settings.matchTimeZone else { return }
         refreshSystemTimeZone()
         guard on else {
             update { $0.matchTimeZone = false }

@@ -35,7 +35,7 @@ cp Resources/Info.plist "$APP/Contents/"
 # The newest release tag, so the updater doesn't swap a local build for that release, even when
 # this checkout is behind it (git describe would name an older tag).
 tag=$(git tag --list 'v*' --sort=-v:refname 2>/dev/null | head -1)
-if [ -n "$tag" ]; then
+if [[ -n "$tag" && "${1:-}" != standalone ]]; then
   plutil -replace CFBundleShortVersionString -string "${tag#v}" "$APP/Contents/Info.plist"
 fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"

@@ -68,11 +68,15 @@ public final class AppFilterIdentity {
     }
 
     public static func enclosingApps(_ executable: URL) -> Set<String> {
-        var url = executable
+        let path = executable.path
+        guard executable.isFileURL, path.hasPrefix("/") else { return [] }
+        // Repeated separators can make URL.deleteLastPathComponent() stop progressing.
+        let parts = path.split(separator: "/")
         var ids = Set<String>()
-        while url.pathComponents.count > 1 {
-            if url.pathExtension == "app", let id = Bundle(url: url)?.bundleIdentifier { ids.insert(id) }
-            url.deleteLastPathComponent()
+        for index in parts.indices where parts[index].hasSuffix(".app") {
+            let folder = "/" + parts[...index].joined(separator: "/")
+            let url = URL(fileURLWithPath: folder, isDirectory: true)
+            if let id = Bundle(url: url)?.bundleIdentifier { ids.insert(id) }
         }
         return ids
     }

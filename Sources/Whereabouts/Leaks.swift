@@ -97,10 +97,16 @@ extension Monitor {
     func checkLeaks() async {
         guard !leakInFlight else { leakRecheckQueued = true; return }
         leakInFlight = true
-        defer { leakInFlight = false; leakRecheckQueued = false }
+        defer {
+            leakInFlight = false
+            leakRecheckQueued = false
+            let waiters = leakWaiters
+            leakWaiters = []
+            waiters.forEach { $0.resume() }
+        }
         repeat {
             leakRecheckQueued = false
-            let generation = pathChanges
+            let generation = pathChanges, started = ContinuousClock.now
             let baseline = geo.location
             let result = if let leakProbe { await leakProbe(baseline) } else { await probeLeaks(baseline) }
             guard !Task.isCancelled else { return }
@@ -110,6 +116,8 @@ extension Monitor {
             }
             if !leakRecheckQueued {
                 leak = result
+                leakCheckedAt = started
+                refreshProtectedLaunches()
                 announceLeaks()
             }
         } while leakRecheckQueued
@@ -120,6 +128,11 @@ extension Monitor {
         async let udp = checkUdp(baseline)
         async let dns = checkDns(baseline)
         return LeakStatus(ipv6: await ipv6, udp: await udp, dns: await dns)
+    }
+
+    private func diagnosticLocation(_ ip: String) async -> Location? {
+        if settings.customLookupURL.isEmpty { return await geolocate(ip) }
+        return try? await customLocation(settings.customLookupURL, ip: ip)
     }
 
     private func checkIpv6(_ baseline: Location?) async -> ExitCheck {
@@ -141,7 +154,7 @@ extension Monitor {
         }
         guard let ip else { return missingIpv6Check(ipv4Answered: ipv4Answered, pathSupportsIPv6: pathSupportsIPv6) }
 
-        let located = await geolocate(ip)
+        let located = await diagnosticLocation(ip)
         var check = ExitCheck(state: .unknown, ip: ip, isp: located?.isp, message: "")
         guard let located, let code = located.countryCode else {
             check.message = "You have IPv6 (\(ip)) but its location couldn't be resolved."
@@ -194,7 +207,7 @@ extension Monitor {
         }
         var places: [Location] = []
         for other in others {
-            guard let located = await geolocate(other), let code = located.countryCode else { continue }
+            guard let located = await diagnosticLocation(other), let code = located.countryCode else { continue }
             if code != exitCode {
                 return ExitCheck(state: .leak, ip: other, isp: located.isp,
                                  message: "UDP leaves from \(other) in \(located.place) while your IP exits in \(baseline.place). WebRTC shows sites that address: UDP is bypassing the tunnel.")
@@ -231,7 +244,7 @@ extension Monitor {
         }
         // Only public addresses geolocate (anycast ones only to their registry), and the first two answer the question.
         for i in resolvers.indices.filter({ !resolvers[$0].isPrivate && !globalResolvers.contains(resolvers[$0].address.lowercased()) }).prefix(2) {
-            guard let l = await geolocate(resolvers[i].address) else { continue }
+            guard let l = await diagnosticLocation(resolvers[i].address) else { continue }
             resolvers[i].country = l.country
             resolvers[i].countryCode = l.countryCode
             resolvers[i].isp = l.isp
@@ -263,7 +276,7 @@ extension Monitor {
         // the VPN's own provider means DNS rides the tunnel, e.g. a VPN on the router that intercepts it.
         if vpnLikely, let baseline, let exitIsp = baseline.isp,
            let out = try? await run("/usr/bin/dig", ["+short", "+time=3", "+tries=1"] + egressQuery(resolvers[0].address), timeout: 8),
-           let egress = dnsEgress(out), let via = await geolocate(egress), sameNetwork(via, baseline) {
+           let egress = dnsEgress(out), let via = await diagnosticLocation(egress), sameNetwork(via, baseline) {
             return DnsCheck(state: .ok, resolvers: resolvers,
                             message: "DNS goes to \(list), and lookups leave from \(egress) (\(via.isp ?? exitIsp)), the same provider as your VPN exit, so they ride the tunnel.")
         }

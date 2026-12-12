@@ -56,10 +56,44 @@ func runAppleScript(_ source: String, timeout: Int = 2) async throws -> String {
 }
 
 extension Monitor {
+    func observeTabHints() {
+        tabHintObserver = DistributedNotificationCenter.default().addObserver(
+            forName: AlibiHost.tabChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.siteTask != nil, !self.settings.privacyMode else { return }
+                let now = ContinuousClock.now
+                if let last = self.lastTabHint, last.duration(to: now) < .milliseconds(500) { return }
+                self.lastTabHint = now
+                // Re-read the active tab locally. A notification never supplies a site or a verdict.
+                self.configureSiteWatch()
+            }
+        }
+    }
+
+    func configureSiteWatch() {
+        siteTask?.cancel()
+        siteTask = nil
+        guard !testing, !Demo.enabled else { return }
+        guard settings.browserWatch, !settings.siteRules.isEmpty,
+              let name = NSWorkspace.shared.frontmostApplication?.localizedName,
+              browsers[name.lowercased()] != nil else {
+            if settings.browserWatch || site.state != .disabled { Task { await checkSite() } }
+            return
+        }
+        siteTask = loop(every: 5) { await $0.checkSite() }
+    }
+
     func checkSite() async {
-        guard !siteInFlight else { return }
+        guard !siteInFlight else { siteQueued = true; return }
         siteInFlight = true
-        defer { siteInFlight = false }
+        defer {
+            siteInFlight = false
+            if siteQueued {
+                siteQueued = false
+                Task { await checkSite() }
+            }
+        }
         let generation = pathChanges, rules = settings.siteRules, watching = settings.browserWatch
 
         var next: SiteWatchStatus
@@ -72,7 +106,7 @@ extension Monitor {
         } else {
             next = await evaluateActiveTab()
         }
-        guard generation == pathChanges, rules == settings.siteRules, watching == settings.browserWatch else { return }
+        guard !Task.isCancelled, generation == pathChanges, rules == settings.siteRules, watching == settings.browserWatch else { return }
 
         // A tab we can't read is "unknown", not a recovery.
         let trigger: TriggerState = switch next.state {
@@ -157,7 +191,7 @@ extension Monitor {
             siteAlertKey = nil
             return SiteWatchStatus(state: .idle, browser: name, host: host, message: "\(host) has no location rule.")
         }
-        guard let loc = geo.location, loc.countryCode != nil, geo.kind == .safe || geo.kind == .violation else {
+        guard let loc = geo.location, canEvaluateSite(loc, rule: rule), geo.kind != .offline, geo.kind != .checking else {
             return SiteWatchStatus(state: .noLocation, browser: name, host: host, rule: rule, message: "Waiting for your location to check \(host)…")
         }
 

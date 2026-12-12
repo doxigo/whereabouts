@@ -7,6 +7,13 @@ enum ProtectionAction: Equatable {
     case verify
 }
 
+func canEvaluateSite(_ location: Location, rule: SiteRule) -> Bool {
+    guard let country = location.countryCode?.uppercased(), !country.isEmpty, !rule.locations.isEmpty else { return false }
+    let matching = rule.locations.filter { $0.countryCode == country }
+    if matching.isEmpty || matching.contains(where: { $0.city == nil }) { return true }
+    return location.city?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+}
+
 struct ProtectionState {
     private var previousViolation: Location?
 
@@ -23,19 +30,21 @@ struct ProtectionState {
     static func action(settings: AppSettings, geo: GeoStatus, site: SiteWatchStatus,
                        kill: KillSwitchStatus, paused: Bool) -> ProtectionAction {
         guard settings.killSwitch, !kill.suppressed else { return .none }
-        // Paused: nothing new blocks, but a hold still ends on the allowed check it was waiting for.
-        if paused { return kill.held && geo.kind == .safe ? .releaseHold : .none }
+        let release = kill.held && (geo.kind == .safe || (kill.verifying && !settings.strictProtection))
+        if paused { return release ? .releaseHold : .none }
         var siteReason: String?
-        if settings.browserWatch, site.state == .mismatch, let rule = site.rule, rule.killSwitch,
-           geo.kind == .safe || geo.kind == .violation, let location = geo.location, !locationSatisfies(location, rule) {
-            siteReason = site.message
+        if settings.browserWatch, let rule = site.rule, rule.killSwitch,
+           geo.kind != .offline, geo.kind != .checking, let location = geo.location,
+           canEvaluateSite(location, rule: rule), !locationSatisfies(location, rule) {
+            siteReason = site.state == .mismatch ? site.message
+                : "\(site.host ?? rule.domain) requires \(rule.requirement). Your IP is in \(location.cityPlace)."
         }
         if let reason = geo.kind == .violation && geo.confirmed != false ? geo.message : siteReason {
-            return !kill.active || kill.held ? .block(reason) : .none
+            return !kill.active || kill.held || kill.degraded ? .block(reason) : .none
         }
+        if kill.active, !kill.held, kill.degraded { return .block(kill.reason ?? "Retrying the firewall block.") }
         if settings.strictProtection, geo.kind != .safe, !kill.active || kill.held { return .verify }
-        if kill.held && geo.kind == .safe { return .releaseHold }
-        return .none
+        return release ? .releaseHold : .none
     }
 }
 

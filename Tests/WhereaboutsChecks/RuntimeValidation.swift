@@ -1,3 +1,4 @@
+@testable import WhereaboutsCore
 import Foundation
 
 func runtimeReportFailed(_ report: String) -> Bool {

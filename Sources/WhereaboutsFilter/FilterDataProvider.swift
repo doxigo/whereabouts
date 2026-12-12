@@ -4,21 +4,37 @@ import Network
 import NetworkExtension
 
 @objc(WAFilterDataProvider)
-final class FilterDataProvider: NEFilterDataProvider, NSXPCListenerDelegate {
+final class FilterDataProvider: NEFilterDataProvider, NSXPCListenerDelegate, @unchecked Sendable {
+    // NetworkExtension, XPC, KVO and timer callbacks share this lock. A stopped
+    // instance must ignore late callbacks even if macOS starts it again.
     private let lock = NSLock()
+    private var generation = 0
     private var apps: Set<String> = []
     private var owner: uid_t?
+    private var configurationValid = false
     private var lease = AppFilterLease()
-    private var expiryTimer: DispatchSourceTimer?
-    private var client: NSXPCConnection?
-    private var listener: NSXPCListener?
-    private var configurationWatch: NSKeyValueObservation?
-    private var pathMonitor: NWPathMonitor?
+    private struct Resources {
+        var expiryTimer: DispatchSourceTimer?
+        var client: NSXPCConnection?
+        var listener: NSXPCListener?
+        var configurationWatch: NSKeyValueObservation?
+        var pathMonitor: NWPathMonitor?
+
+        func invalidate() {
+            configurationWatch?.invalidate()
+            pathMonitor?.cancel()
+            listener?.invalidate()
+            expiryTimer?.cancel()
+            client?.invalidate()
+        }
+    }
+
+    private var resources = Resources()
     private var route: String?
     private let identities = AppFilterIdentity()
     private var tracked: [UUID: (flow: NEFilterSocketFlow, ids: Set<String>)] = [:]
 
-    override func startFilter(completionHandler: @escaping (Error?) -> Void) {
+    override func startFilter(completionHandler: @escaping @Sendable (Error?) -> Void) {
         guard let team = AppFilter.signingTeam else {
             completionHandler(CocoaError(.fileReadCorruptFile))
             return
@@ -28,55 +44,89 @@ final class FilterDataProvider: NEFilterDataProvider, NSXPCListenerDelegate {
             completionHandler(CocoaError(.fileReadCorruptFile))
             return
         }
+        let currentGeneration: Int? = lock.withLock {
+            guard resources.listener == nil else { return nil }
+            generation += 1
+            return generation
+        }
+        guard let currentGeneration else {
+            completionHandler(CocoaError(.userCancelled))
+            return
+        }
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInitiated))
-        timer.setEventHandler { [weak self] in self?.cutBlockedSockets() }
+        timer.setEventHandler { [weak self] in self?.cutBlockedSockets(generation: currentGeneration) }
         timer.activate()
-        lock.withLock { expiryTimer = timer }
-        configurationWatch = observe(\.filterConfiguration, options: [.initial, .new]) { [weak self] provider, _ in
+        let watch = observe(\.filterConfiguration, options: [.initial, .new]) { [weak self] provider, _ in
             guard let self else { return }
-            let config = provider.filterConfiguration.vendorConfiguration
             lock.withLock {
+                guard self.generation == currentGeneration else { return }
+                let config = provider.filterConfiguration.vendorConfiguration
                 self.lease.revoke()
+                self.configurationValid = false
                 if let uid = config?["owner"] as? UInt32, let ids = config?["apps"] as? [String] {
                     self.owner = uid
                     self.apps = Set(ids)
+                    self.configurationValid = true
                 }
             }
-            cutBlockedSockets()
+            cutBlockedSockets(generation: currentGeneration)
         }
         let listener = NSXPCListener(machServiceName: AppFilter.service(team: team))
         listener.setConnectionCodeSigningRequirement(AppFilter.requirement(for: AppFilter.hostID, team: team))
         listener.delegate = self
-        self.listener = listener
-        listener.resume()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let current = AppFilter.route(path)
             lock.withLock {
+                guard self.generation == currentGeneration else { return }
                 if self.route != nil, self.route != current { self.lease.invalidate() }
                 self.route = current
             }
-            cutBlockedSockets()
+            cutBlockedSockets(generation: currentGeneration)
         }
-        pathMonitor = monitor
-        monitor.start(queue: DispatchQueue(label: "Whereabouts.filter.path"))
-        apply(NEFilterSettings(rules: [], defaultAction: .filterData), completionHandler: completionHandler)
+        let started = lock.withLock {
+            guard generation == currentGeneration else { return false }
+            resources = Resources(expiryTimer: timer, listener: listener, configurationWatch: watch, pathMonitor: monitor)
+            listener.resume()
+            monitor.start(queue: DispatchQueue(label: "Whereabouts.filter.path"))
+            return true
+        }
+        guard started else {
+            timer.cancel()
+            completionHandler(CocoaError(.userCancelled))
+            return
+        }
+        apply(NEFilterSettings(rules: [], defaultAction: .filterData)) { [weak self] error in
+            guard let self, lock.withLock({ self.generation == currentGeneration }) else {
+                completionHandler(CocoaError(.userCancelled))
+                return
+            }
+            if error != nil { stop(generation: currentGeneration) }
+            completionHandler(error)
+        }
     }
 
     override func stopFilter(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        configurationWatch = nil
-        pathMonitor?.cancel()
-        listener?.invalidate()
-        lock.withLock {
-            expiryTimer?.cancel()
-            expiryTimer = nil
-            client?.invalidate()
-            client = nil
+        stop()
+        completionHandler()
+    }
+
+    private func stop(generation expected: Int? = nil) {
+        let previous: Resources? = lock.withLock {
+            guard expected == nil || generation == expected else { return nil }
+            generation += 1
+            let previous = resources
+            resources = Resources()
+            owner = nil
+            configurationValid = false
+            apps.removeAll()
+            route = nil
             lease.invalidate()
             tracked.removeAll()
+            return previous
         }
-        completionHandler()
+        previous?.invalidate()
     }
 
     override func sleep(completionHandler: @escaping () -> Void) {
@@ -85,36 +135,49 @@ final class FilterDataProvider: NEFilterDataProvider, NSXPCListenerDelegate {
         completionHandler()
     }
 
-    override func wake() { lock.withLock { lease.invalidate() } }
+    override func wake() {
+        lock.withLock { lease.invalidate() }
+        cutBlockedSockets()
+    }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         let user = connection.effectiveUserIdentifier
-        return lock.withLock {
-            guard user == owner else { return false }
-            client?.invalidate()
+        var previous: NSXPCConnection?
+        let accepted = lock.withLock {
+            guard listener === resources.listener, configurationValid, user == owner else { return false }
+            previous = resources.client
             lease.revoke()
             let session = FilterSession(provider: self, connection: connection)
             connection.exportedInterface = NSXPCInterface(with: AppFilterSession.self)
             connection.exportedObject = session
             connection.invalidationHandler = { [weak self, weak connection] in
                 guard let self else { return }
-                lock.withLock {
-                    if self.client === connection { self.client = nil; self.lease.revoke() }
+                let disconnected = lock.withLock {
+                    guard let connection, self.resources.client === connection else { return false }
+                    self.resources.client = nil
+                    self.lease.revoke()
+                    return true
                 }
-                cutBlockedSockets()
+                if disconnected { cutBlockedSockets() }
             }
-            client = connection
+            resources.client = connection
             connection.resume()
             return true
         }
+        if let previous {
+            previous.invalidate()
+            cutBlockedSockets()
+        }
+        return accepted
     }
 
     fileprivate func verify(_ connection: NSXPCConnection?, expected: [String], checkedUptime: UInt64, expiresUptime: UInt64) -> (Bool, Bool) {
         let result = lock.withLock {
-            guard let connection, client === connection, connection.effectiveUserIdentifier == owner else { return (false, false) }
+            guard let connection, resources.client === connection, configurationValid,
+                  connection.effectiveUserIdentifier == owner else { return (false, false) }
             guard Set(expected) == apps else { lease.revoke(); return (false, false) }
             lease.verify(checkedUptime: checkedUptime, expiresUptime: expiresUptime)
-            if let deadline = lease.deadline { expiryTimer?.schedule(deadline: deadline) }
+            if let deadline = lease.deadline { resources.expiryTimer?.schedule(deadline: deadline) }
             return (true, lease.permits())
         }
         if !result.1 { cutBlockedSockets() }
@@ -122,12 +185,15 @@ final class FilterDataProvider: NEFilterDataProvider, NSXPCListenerDelegate {
     }
 
     override func handleNewFlow(_ flow: NEFilterFlow) -> NEFilterNewFlowVerdict {
-        guard let socket = flow as? NEFilterSocketFlow, let owner = lock.withLock({ self.owner }) else { return .allow() }
+        guard let socket = flow as? NEFilterSocketFlow else { return .allow() }
+        let (currentGeneration, uid) = lock.withLock { (generation, owner) }
+        guard let owner = uid else { return .allow() }
         var ids = identities.bundleIDs(for: socket.sourceAppAuditToken, owner: owner)
         if socket.sourceProcessAuditToken != socket.sourceAppAuditToken {
             ids.formUnion(identities.bundleIDs(for: socket.sourceProcessAuditToken, owner: owner))
         }
         return lock.withLock {
+            guard generation == currentGeneration && self.owner == owner else { return .drop() }
             guard !apps.isDisjoint(with: ids) else { return .allow() }
             guard lease.permits() else { return .drop() }
             tracked[socket.identifier] = (socket, ids)
@@ -152,10 +218,11 @@ final class FilterDataProvider: NEFilterDataProvider, NSXPCListenerDelegate {
         }
     }
 
-    private func cutBlockedSockets() {
+    private func cutBlockedSockets(generation expected: Int? = nil) {
         let blocked: [NEFilterSocketFlow] = lock.withLock {
+            guard expected == nil || generation == expected else { return [] }
             if let deadline = lease.deadline, DispatchTime.now() < deadline {
-                expiryTimer?.schedule(deadline: deadline)
+                resources.expiryTimer?.schedule(deadline: deadline)
                 return []
             }
             return tracked.values.filter { !apps.isDisjoint(with: $0.ids) }.map(\.flow)

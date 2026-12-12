@@ -91,12 +91,12 @@ struct RemovableRow<Content: View>: View {
 /// The app's text field: a white well with a hairline border, an accent ring while it has focus
 /// and a red border while its value is invalid. `.roundedBorder` in a grouped form draws a grey
 /// well on a grey card, which reads as disabled.
-struct FieldStyle: TextFieldStyle {
+struct FieldStyle: @preconcurrency TextFieldStyle {
     var invalid = false
     var icon: String?
     var alignment = TextAlignment.leading
 
-    func _body(configuration: TextField<Self._Label>) -> some View {
+    @MainActor func _body(configuration: TextField<Self._Label>) -> some View {
         Chrome(invalid: invalid, icon: icon) { configuration.multilineTextAlignment(alignment) }
     }
 
