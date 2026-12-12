@@ -156,9 +156,9 @@ The kill switch state outranks every other state, and the all-clear glyph never 
 
 ## Install
 
-Download the latest `Whereabouts-<version>.dmg` from [Releases](https://github.com/doxigo/whereabouts/releases/latest), open it and drag **Whereabouts** to Applications. It needs an Apple silicon Mac on macOS 14 or later.
+Whereabouts needs an Apple silicon Mac on macOS 14 or later. Download `Whereabouts-<version>.dmg` and its `.sha256` file from [Releases](https://github.com/doxigo/whereabouts/releases/latest). [Verify the download](RELEASING.md#verify-the-download), open the disk image and drag **Whereabouts** to Applications.
 
-The [release workflow](RELEASING.md) requires Developer ID signatures and Apple notarization. Older releases may be ad hoc. Check the release notes and use a trusted signed build for per-app enforcement.
+Check the release notes for the signing method. **Ad-hoc builds** require manual updates and cannot activate the per-app filter. If macOS blocks an ad-hoc build on first launch, use **System Settings > Privacy & Security > Open Anyway** only after verifying the download and confirming you trust its source.
 
 ## Building
 
@@ -236,7 +236,7 @@ The [Build workflow](.github/workflows/build.yml) runs `./build.sh` and the self
 
 ### Releasing
 
-The [release workflow](.github/workflows/release.yml) builds from a version tag, runs signed update tests, notarizes and staples the app and disk image, then publishes the image with a SHA-256 checksum. Missing credentials stop the release. See [RELEASING.md](RELEASING.md) for the protected GitHub environment, required certificates, profiles and API key.
+The [release workflow](.github/workflows/release.yml) publishes a disk image and SHA-256 checksum. Tag pushes default to ad-hoc signing when all eight Apple settings are absent. With all eight configured, the workflow signs with Developer ID and notarizes the app and disk image. Partial configuration or a signing or notarization failure stops the release. See [RELEASING.md](RELEASING.md) for setup and manual ad-hoc releases.
 
 ## Regenerating the icon
 

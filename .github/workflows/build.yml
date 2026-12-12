@@ -26,5 +26,7 @@ jobs:
         run: python3 Scripts/test_measure_runtime.py
       - name: Browser tab event tests
         run: node Scripts/test-alibi-tabs.mjs
-      - name: Check release script syntax
-        run: bash -n Scripts/release.sh
+      - name: Check release signing modes
+        run: |
+          bash -n Scripts/release.sh
+          bash Scripts/test-release.sh
