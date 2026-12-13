@@ -159,10 +159,10 @@ import Foundation
     check(isTunnelInterface("utun4") && !isTunnelInterface("en0"), "tunnel interfaces")
     check(routeInterface("   route to: 100.64.0.1\n    gateway: 10.33.0.2\n  interface: utun22\n      flags: <UP>\n") == "utun22"
           && routeInterface("route: writing to routing socket: not in table\n") == nil, "route lookup names the interface a resolver leaves from")
-    check(dnsEgress("\"45.13.191.194\"\n") == "45.13.191.194", "DNS egress: resolver address")
-    check(dnsEgress("\"172.253.1.2\"\n\"edns0-client-subnet 45.13.191.0/24\"\n") == "45.13.191.0", "DNS egress: client subnet wins")
+    check(dnsEgress("\"45.13.191.194\"\n") == DnsEgress(address: "45.13.191.194"), "DNS egress: resolver address")
+    check(dnsEgress("\"172.253.1.2\"\n\"edns0-client-subnet 45.13.191.0/24\"\n") == DnsEgress(address: "45.13.191.0", prefix: 24), "DNS egress: client subnet wins")
     check(dnsEgress(";; connection timed out; no servers could be reached\n") == nil, "DNS egress: timeout")
-    check(egressQuery("1.1.1.1").suffix(3) == ["ch", "txt", "whoami.cloudflare"] && egressQuery("8.8.8.8").last == "o-o.myaddr.l.google.com",
+    check(egressQuery("1.1.1.1") == ["@1.1.1.1", "ch", "txt", "whoami.cloudflare"] && egressQuery("8.8.8.8") == ["@8.8.8.8", "txt", "o-o.myaddr.l.google.com"],
           "Cloudflare is asked its own whoami, which names the client")
 
     // Kill switch helper
@@ -518,6 +518,7 @@ import Foundation
     check(newerRelease(release, than: "1.10.0") == nil, "same version isn't an update")
     check(newerRelease(["tag_name": "v2.0.0", "html_url": "https://example.com/r"], than: "1.0")?.dmg == nil, "release without a disk image")
 
+    await dnsTests { ok, message in check(ok, message) }
     await regressionTests { ok, message in check(ok, message) }
     await protectionFeatureTests { ok, message in check(ok, message) }
 

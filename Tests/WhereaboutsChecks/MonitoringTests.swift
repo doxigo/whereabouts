@@ -27,6 +27,49 @@ import Foundation
     monitor.markChecking()
     check(monitor.effectiveSettings.activeProfile == nil, "a route change clears the automatic selection")
 
+    let moving = Monitor(testing: true)
+    moving.geo = GeoStatus(kind: .safe, location: exit, vpnName: "Work VPN")
+    moving.leakCheckedAt = .now
+    let newExit = Location(ip: "203.0.113.1", countryCode: "XA")
+    var pending: CheckedContinuation<(Location, Provider)?, Never>?
+    var probes = 0
+    moving.lookup = {
+        probes += 1
+        if probes == 1 { return await withCheckedContinuation { pending = $0 } }
+        return (newExit, .ipWho)
+    }
+    let oldLookup = Task { await moving.checkGeo() }
+    while pending == nil { await Task.yield() }
+    let queued = Task { await moving.checkGeo() }
+    while !moving.geoRecheckQueued { await Task.yield() }
+    moving.networkChanged()
+    moving.networkChanged()
+    let revoked = await queued.value
+    check(revoked.kind == .checking && moving.geo.vpnName == nil && moving.leakCheckedAt == nil,
+          "network notifications revoke the previous VPN, diagnostics and queued approval immediately")
+    await moving.netDebounce?.value
+    await moving.wakeTask?.value
+    check(probes == 2 && moving.geo.location == newExit, "a VPN event burst triggers one fresh check without waiting for the old provider")
+    pending?.resume(returning: (exit, .ipWho))
+    _ = await oldLookup.value
+    check(moving.geo.location == newExit && !moving.geoInFlight, "the previous route cannot overwrite a completed network refresh")
+
+    var oldProbe: CheckedContinuation<LeakStatus, Never>?
+    moving.leakProbe = { _ in await withCheckedContinuation { oldProbe = $0 } }
+    let oldLeaks = Task { await moving.checkLeaks() }
+    while oldProbe == nil { await Task.yield() }
+    moving.sensitiveApps.preflighting = true
+    moving.lookup = { (exit, .ipWho) }
+    moving.leakProbe = { baseline in LeakStatus(dns: DnsCheck(state: baseline == exit ? .ok : .unknown, message: "current route")) }
+    moving.networkChanged()
+    await moving.netDebounce?.value
+    await moving.wakeTask?.value
+    check(moving.leak.dns.state == .ok, "an old preflight cannot delay automatic diagnostics for the new route")
+    moving.sensitiveApps.preflighting = false
+    oldProbe?.resume(returning: LeakStatus(dns: DnsCheck(state: .leak, message: "old route")))
+    await oldLeaks.value
+    check(moving.leak.dns.message == "current route" && !moving.leakInFlight, "an old DNS result cannot replace the new result")
+
     check(AlibiHost.isTabHint(Data(#"{"tabChanged":true}"#.utf8)), "accept a tab change hint")
     check(!AlibiHost.isTabHint(Data(#"{"tabChanged":true,"host":"fake.example"}"#.utf8)), "reject externally supplied tab data")
     let custom = "https://geo.example.test/lookup"

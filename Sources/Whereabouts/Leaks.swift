@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 // Leak checks: the paths that bypass a VPN even when the IPv4 exit looks
 // perfect — IPv6 traffic, UDP (what WebRTC shows a page) and DNS queries. Each is
@@ -58,25 +59,165 @@ func isPrivateAddress(_ address: String) -> Bool {
 
 private let cloudflareResolvers: Set<String> = ["1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001"]
 
-/// The `dig` question that makes `resolver` say where lookups reach it from. Google's names the
-/// client subnet a resolver passes on, but Cloudflare passes none, so Google would only see
-/// Cloudflare; Cloudflare's own whoami names the client.
-func egressQuery(_ resolver: String) -> [String] {
-    cloudflareResolvers.contains(resolver.lowercased()) ? ["@\(resolver)", "ch", "txt", "whoami.cloudflare"] : ["txt", "o-o.myaddr.l.google.com"]
+func egressQuery(_ resolver: String, standardClass: Bool = false) -> [String] {
+    if !standardClass, cloudflareResolvers.contains(resolver.lowercased()) {
+        return ["@\(resolver)", "ch", "txt", "whoami.cloudflare"]
+    }
+    return ["@\(resolver)", "txt", "o-o.myaddr.l.google.com"]
 }
 
-/// The address a lookup reaches the internet from, from `dig +short` with `egressQuery`: the client
-/// subnet a resolver passes on (ECS) if any, else the one address it names.
-func dnsEgress(_ digOutput: String) -> String? {
-    let values = digOutput.split(separator: "\n").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\" ")) }
-    if let ecs = values.first(where: { $0.hasPrefix("edns0-client-subnet ") }) {
-        return ecs.dropFirst("edns0-client-subnet ".count).split(separator: "/").first.map(String.init)
+struct DnsEgress: Equatable {
+    let address: String
+    var prefix: Int?
+
+    func matches(_ exit: String) -> Bool {
+        guard let prefix else { return address == exit }
+        guard (24...32).contains(prefix), let network = IPv4Address(address), let ip = IPv4Address(exit) else { return false }
+        let mask = UInt8.max << (32 - prefix)
+        return network.rawValue.prefix(3) == ip.rawValue.prefix(3)
+            && network.rawValue[3] == (ip.rawValue[3] & mask)
     }
-    return values.first { !$0.isEmpty && !$0.hasPrefix(";") }
+}
+
+/// Google can report both the recursive resolver and the client subnet (ECS).
+/// Only the latter identifies the client. Never treat a broad prefix as an exit match.
+func dnsEgress(_ digOutput: String) -> DnsEgress? {
+    let values = digOutput.split(separator: "\n")
+        .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\" \r")) }
+        .filter { !$0.isEmpty && !$0.hasPrefix(";") }
+    let marker = "edns0-client-subnet "
+    let addresses = values.filter(isIPAddress)
+    guard addresses.count <= 1 else { return nil }
+    if let ecs = values.first(where: { $0.hasPrefix(marker) }), values.count == addresses.count + 1 {
+        let parts = ecs.dropFirst(marker.count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, let prefix = Int(parts[1]), (24...32).contains(prefix),
+              IPv4Address(String(parts[0])) != nil, !isPrivateAddress(String(parts[0])) else { return nil }
+        let subnet = DnsEgress(address: String(parts[0]), prefix: prefix)
+        return subnet.matches(subnet.address) ? subnet : nil
+    }
+    guard values.count == 1, let address = addresses.first, !isPrivateAddress(address) else { return nil }
+    return DnsEgress(address: address)
+}
+
+struct DnsPath {
+    var iface: String?
+    var egress: DnsEgress?
+    var usedStandardFallback = false
+}
+
+func dnsPath(_ address: String, iface: String?, query: @Sendable ([String]) async -> String?) async -> DnsPath {
+    guard !isTunnelInterface(iface), !Task.isCancelled else { return DnsPath(iface: iface) }
+    let output = await query(egressQuery(address))
+    // A forwarding router can refuse CHAOS queries while answering ordinary TXT queries.
+    if cloudflareResolvers.contains(address.lowercased()), (output ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+       !Task.isCancelled {
+        let fallback = await query(egressQuery(address, standardClass: true))
+        return DnsPath(iface: iface, egress: fallback.flatMap(dnsEgress), usedStandardFallback: true)
+    }
+    return DnsPath(iface: iface, egress: output.flatMap(dnsEgress))
+}
+
+func probeDnsPath(_ address: String) async -> DnsPath {
+    let args = ["-n", "get"] + (address.contains(":") ? ["-inet6"] : []) + [address]
+    let route = try? await run("/sbin/route", args, timeout: 3)
+    return await dnsPath(address, iface: route.flatMap(routeInterface)) { query in
+        try? await run("/usr/bin/dig", ["+short", "+time=2", "+tries=2"] + query, timeout: 6)
+    }
 }
 
 /// A resolver on this Mac itself: a DNS proxy (Cloudflare WARP, NextDNS, dnscrypt-proxy) that forwards queries on its own.
 func isLoopbackAddress(_ address: String) -> Bool { address == "::1" || address.hasPrefix("127.") }
+
+@MainActor
+func assessDns(_ blocks: [ResolverBlock], baseline: Location?, vpnLikely: Bool,
+               probe: @escaping @Sendable (String) async -> DnsPath,
+               locate: (String) async -> Location?) async -> DnsCheck {
+    let defaults = blocks.filter { $0.scopedDomain == nil || $0.scopedDomain == "." }
+    var resolvers = defaults.flatMap { block in
+        block.nameservers.map { DnsResolver(address: $0, iface: block.iface, isPrivate: isPrivateAddress($0)) }
+    }
+    guard !resolvers.isEmpty else {
+        return DnsCheck(state: .unknown, message: "No default DNS resolvers are configured.", reason: "No default DNS")
+    }
+    let addresses = Set(resolvers.filter { !isTunnelInterface($0.iface) }.map(\.address))
+    guard addresses.count <= 3, resolvers.allSatisfy({ isIPAddress($0.address) }) else {
+        return DnsCheck(state: .inconclusive, resolvers: resolvers, message: "Whereabouts couldn't check every default resolver.", reason: "Unverified resolvers")
+    }
+
+    // A router VPN leaves the Mac on Wi-Fi. Test each configured destination even without a VPN name.
+    let paths = await withTaskGroup(of: (String, DnsPath).self) { group in
+        for address in addresses {
+            group.addTask { (address, await probe(address)) }
+        }
+        var paths: [String: DnsPath] = [:]
+        for await (address, path) in group { paths[address] = path }
+        return paths
+    }
+
+    var unverified: [(reason: String, message: String)] = []
+    var evidence: [String] = []
+    for i in resolvers.indices {
+        let address = resolvers[i].address
+        let path = paths[address]
+        if !isTunnelInterface(resolvers[i].iface), let iface = path?.iface { resolvers[i].iface = iface }
+        if let iface = resolvers[i].iface, isTunnelInterface(iface) {
+            evidence.append("\(address) uses the VPN tunnel (\(iface)).")
+            continue
+        }
+        guard let baseline, let exit = baseline.ip else {
+            return DnsCheck(state: .unknown, resolvers: resolvers, message: "DNS needs a public IPv4 address to compare with.", reason: "Waiting on IPv4")
+        }
+        let egress = path?.egress
+        if let egress, egress.matches(exit) {
+            evidence.append(egress.prefix == nil ? "\(address) sees the same public IP as your IPv4 connection."
+                            : "\(address) reports a client subnet that includes your public IPv4 address.")
+            continue
+        }
+
+        let reportsClient = (cloudflareResolvers.contains(address.lowercased()) && path?.usedStandardFallback == false)
+            || egress?.prefix != nil
+        var upstream: Location?
+        if !reportsClient, let egress {
+            upstream = await locate(egress.address)
+            if vpnLikely, let upstream, sameNetwork(upstream, baseline) {
+                evidence.append("\(address) forwards queries through the same provider as your IPv4 exit.")
+                continue
+            }
+        }
+        if isLoopbackAddress(address) {
+            unverified.append(("Local DNS proxy", "A DNS proxy on this Mac (\(address)) did not confirm where it forwards queries."))
+            continue
+        }
+        if vpnLikely, resolvers[i].isPrivate, let iface = path?.iface {
+            return DnsCheck(state: .leak, resolvers: resolvers, message: "DNS goes to \(address) on \(iface) outside the VPN tunnel.")
+        }
+        if vpnLikely, !resolvers[i].isPrivate, !globalResolvers.contains(address.lowercased()),
+           let location = await locate(address) {
+            resolvers[i].country = location.country
+            resolvers[i].countryCode = location.countryCode
+            resolvers[i].isp = location.isp
+            if let code = location.countryCode, let exitCode = baseline.countryCode, code != exitCode {
+                return DnsCheck(state: .leak, resolvers: resolvers,
+                                message: "DNS goes to \(address) in \(location.country ?? code), while IPv4 exits in \(baseline.place).")
+            }
+        }
+        if egress == nil {
+            unverified.append(("No DNS evidence", "\(address) returned no usable address for the DNS check."))
+        } else if reportsClient {
+            unverified.insert(("Different DNS exit", "The client address or subnet reported by \(address) differs from your IPv4 exit."), at: 0)
+        } else if let upstream, let asn = upstream.asn {
+            let provider = [upstream.isp, "AS\(asn)", upstream.country].compactMap { $0 }.joined(separator: ", ")
+            unverified.append(("Unverified (AS\(asn))", "\(address) reported an upstream resolver on \(provider) but no client IP or subnet."))
+        } else {
+            unverified.append(("No client IP", "\(address) reported its upstream resolver but did not identify your connection."))
+        }
+    }
+    if let first = unverified.first {
+        return DnsCheck(state: .inconclusive, resolvers: resolvers,
+                        message: unverified.map(\.message).joined(separator: " "), reason: first.reason)
+    }
+    return DnsCheck(state: .ok, resolvers: resolvers, message: evidence.joined(separator: " "))
+}
 
 func unansweredExitCheck(_ transport: String) -> ExitCheck {
     ExitCheck(state: .unknown, message: "No \(transport) probe answered. Connectivity and leak protection could not be verified.", reason: "No answer")
@@ -96,21 +237,24 @@ func missingIpv6Check(ipv4Answered: Bool, pathSupportsIPv6: Bool?) -> ExitCheck 
 extension Monitor {
     func checkLeaks() async {
         guard !leakInFlight else { leakRecheckQueued = true; return }
+        let generation = pathChanges
         leakInFlight = true
         defer {
-            leakInFlight = false
-            leakRecheckQueued = false
-            let waiters = leakWaiters
-            leakWaiters = []
-            waiters.forEach { $0.resume() }
+            if generation == pathChanges {
+                leakInFlight = false
+                leakRecheckQueued = false
+                let waiters = leakWaiters
+                leakWaiters = []
+                waiters.forEach { $0.resume() }
+            }
         }
         repeat {
             leakRecheckQueued = false
-            let generation = pathChanges, started = ContinuousClock.now
+            let started = ContinuousClock.now
             let baseline = geo.location
             let result = if let leakProbe { await leakProbe(baseline) } else { await probeLeaks(baseline) }
-            guard !Task.isCancelled else { return }
-            if generation != pathChanges || baseline != geo.location {
+            guard !Task.isCancelled, generation == pathChanges else { return }
+            if baseline != geo.location {
                 leakRecheckQueued = true
                 continue
             }
@@ -232,75 +376,13 @@ extension Monitor {
         guard let output = try? await run("/usr/sbin/scutil", ["--dns"]) else {
             return DnsCheck(state: .unknown, message: "Couldn't read the system DNS configuration.", reason: "Can't read settings")
         }
-        let blocks = parseResolvers(output)
-        guard let block = blocks.first(where: { $0.scopedDomain == nil }) ?? blocks.first else {
-            return DnsCheck(state: .unknown, message: "No DNS resolvers are configured.", reason: "No resolvers")
+        let vpnLikely = geo.vpnName != nil || baseline?.isVpn == true
+            || (settings.ispMode == .allowlist && ispMatches(baseline?.isp, settings.expectedIsps))
+        return await assessDns(parseResolvers(output), baseline: baseline, vpnLikely: vpnLikely,
+                               probe: { await probeDnsPath($0) }) { ip in
+            if !vpnLikely && self.settings.customLookupURL.isEmpty { return await geolocate(ip, allowFallback: false) }
+            return await self.diagnosticLocation(ip)
         }
-
-        let iface = block.iface
-        let tunnel = isTunnelInterface(iface)
-        var resolvers = block.nameservers.prefix(3).map {
-            DnsResolver(address: $0, iface: iface, isPrivate: isPrivateAddress($0))
-        }
-        // Only public addresses geolocate (anycast ones only to their registry), and the first two answer the question.
-        for i in resolvers.indices.filter({ !resolvers[$0].isPrivate && !globalResolvers.contains(resolvers[$0].address.lowercased()) }).prefix(2) {
-            guard let l = await diagnosticLocation(resolvers[i].address) else { continue }
-            resolvers[i].country = l.country
-            resolvers[i].countryCode = l.countryCode
-            resolvers[i].isp = l.isp
-        }
-
-        let list = resolvers.map(\.address).joined(separator: ", ")
-        // A router resolver is normal without a VPN and a leak with one.
-        let vpnLikely = geo.vpnName != nil || (baseline.map { $0.isVpn == true
-            || (settings.ispMode == .allowlist && !settings.expectedIsps.isEmpty && ispMatches($0.isp, settings.expectedIsps)) } ?? false
-        )
-
-        if tunnel {
-            return DnsCheck(state: .ok, resolvers: resolvers, message: "DNS queries go through your VPN tunnel (\(list) via \(iface ?? "tunnel")).")
-        }
-        // A VPN that captures traffic with routes leaves the resolvers on the Wi-Fi service, so the
-        // settings say en0 while the routing table sends every query into the tunnel.
-        var routed: [String] = []
-        for i in resolvers.indices {
-            let address = resolvers[i].address
-            guard let route = try? await run("/sbin/route", ["-n", "get"] + (address.contains(":") ? ["-inet6"] : []) + [address], timeout: 3),
-                  let via = routeInterface(route), isTunnelInterface(via) else { break }
-            resolvers[i].iface = via
-            routed.append(via)
-        }
-        if routed.count == resolvers.count, let via = routed.first {
-            return DnsCheck(state: .ok, resolvers: resolvers, message: "DNS goes to \(list), which your Mac routes into the VPN tunnel (\(via)).")
-        }
-        // The settings only hint; a lookup that reports where it left from settles it. Leaving through
-        // the VPN's own provider means DNS rides the tunnel, e.g. a VPN on the router that intercepts it.
-        if vpnLikely, let baseline, let exitIsp = baseline.isp,
-           let out = try? await run("/usr/bin/dig", ["+short", "+time=3", "+tries=1"] + egressQuery(resolvers[0].address), timeout: 8),
-           let egress = dnsEgress(out), let via = await diagnosticLocation(egress), sameNetwork(via, baseline) {
-            return DnsCheck(state: .ok, resolvers: resolvers,
-                            message: "DNS goes to \(list), and lookups leave from \(egress) (\(via.isp ?? exitIsp)), the same provider as your VPN exit, so they ride the tunnel.")
-        }
-        let primary = resolvers[0]
-        // Where a local proxy sends queries (usually encrypted, often through the tunnel) isn't in scutil.
-        if isLoopbackAddress(primary.address) {
-            return DnsCheck(state: .inconclusive, resolvers: resolvers,
-                            message: "DNS goes to a proxy on this Mac (\(list)), like the one Cloudflare WARP or NextDNS runs. It forwards queries itself, so Whereabouts can't see where they end up.")
-        }
-        if primary.isPrivate {
-            return vpnLikely
-                ? DnsCheck(state: .leak, resolvers: resolvers, message: "Your VPN is up but DNS goes to \(list) on \(iface ?? "your local network") — queries are resolved outside the tunnel.")
-                : DnsCheck(state: .inconclusive, resolvers: resolvers, message: "DNS goes to your local network (\(list)). No VPN is detected, so there's no tunnel for queries to escape.")
-        }
-        let anycast = resolvers.contains { globalResolvers.contains($0.address.lowercased()) }
-        let exitCode = baseline?.countryCode
-        if !anycast, vpnLikely, let code = primary.countryCode, let exitCode, code != exitCode {
-            let who = primary.isp.map { " (\($0))" } ?? ""
-            return DnsCheck(state: .leak, resolvers: resolvers,
-                            message: "DNS goes to \(primary.address)\(who) in \(primary.country ?? code), while your IP exits in \(baseline?.place ?? exitCode) — your queries are resolved outside the tunnel.")
-        }
-        let whereText = primary.country.map { " in \($0)" } ?? ""
-        return DnsCheck(state: .inconclusive, resolvers: resolvers,
-                        message: "DNS goes to \(list)\(whereText), configured on \(iface ?? "a physical interface") rather than a tunnel — Whereabouts can't confirm whether the queries ride your VPN.")
     }
 
     /// Every open leak-check issue, for the status window's hero and the menu's header: leaks, and UDP

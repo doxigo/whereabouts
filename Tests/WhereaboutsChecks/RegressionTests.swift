@@ -206,6 +206,7 @@ import Foundation
         "ipv6": monitor.leak.ipv6.state.label,
         "udp": monitor.leak.udp.state.label,
         "dns": monitor.leak.dns.state.label,
+        "dns_detail": monitor.leak.dns.label,
         "lookup_seconds": lookupSeconds,
         "total_seconds": Date().timeIntervalSince(start),
         "cpu_seconds_including_helpers": cpu,

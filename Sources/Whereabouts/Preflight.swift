@@ -67,7 +67,11 @@ struct PreflightReport {
             guard diagnosticsCurrent else { return .init(name, .waiting, "Waiting for a fresh result.") }
             return .init(name, clear ? .passed : .failed, detail)
         }
-        results.append(diagnostic("DNS", settings.dnsCheck, leak.dns.state == .ok, leak.dns.label))
+        if settings.dnsCheck && diagnosticsCurrent && [.unknown, .inconclusive].contains(leak.dns.state) {
+            results.append(.init("DNS", .waiting, leak.dns.label))
+        } else {
+            results.append(diagnostic("DNS", settings.dnsCheck, leak.dns.state == .ok, leak.dns.label))
+        }
         results.append(diagnostic("IPv6", settings.ipv6Check, [.none, .ok].contains(leak.ipv6.state), leak.ipv6.label))
         results.append(diagnostic("UDP", settings.udpCheck, leak.udp.state == .ok, leak.udp.label))
         if settings.matchTimeZone, let home = settings.homeTimeZone, home != zone,
@@ -79,7 +83,7 @@ struct PreflightReport {
 }
 
 extension Monitor {
-    private var needsLeakEvidence: Bool { settings.ipv6Check || settings.udpCheck || settings.dnsCheck }
+    var needsLeakEvidence: Bool { settings.ipv6Check || settings.udpCheck || settings.dnsCheck }
 
     var preflightDeadline: DispatchTime? {
         guard let checkedAt = sensitiveApps.checkedAt else { return nil }

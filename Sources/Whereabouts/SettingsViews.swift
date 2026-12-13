@@ -37,7 +37,8 @@ struct GeneralSettings: View {
     @State private var customInterval = false
     @State private var draftSeconds = ""
 
-    private static let presets = [(30_000, "Every 30 seconds"), (60_000, "Every minute"), (300_000, "Every 5 minutes"), (900_000, "Every 15 minutes")]
+    private static let presets = [(10_000, "Every 10 seconds"), (30_000, "Every 30 seconds"), (60_000, "Every minute"),
+                                  (300_000, "Every 5 minutes"), (900_000, "Every 15 minutes")]
 
     var body: some View {
         Form {

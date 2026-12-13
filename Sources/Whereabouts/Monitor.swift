@@ -59,7 +59,7 @@ final class Monitor {
 
     // Loop bookkeeping — not UI state.
     @ObservationIgnored var geoInFlight = false
-    @ObservationIgnored var geoRecheckQueued = false
+    var geoRecheckQueued: Bool { !geoWaiters.isEmpty }
     @ObservationIgnored var geoWaiters: [CheckedContinuation<GeoStatus, Never>] = []
     @ObservationIgnored var reachInFlight = false
     @ObservationIgnored var siteInFlight = false
@@ -105,6 +105,7 @@ final class Monitor {
     @ObservationIgnored private var wishWatch: DispatchSourceFileSystemObject?
     @ObservationIgnored private var launchWatch: NSKeyValueObservation?
     @ObservationIgnored var pathMonitor: NWPathMonitor?
+    @ObservationIgnored var configurationWatch: NetworkConfigurationWatch?
     @ObservationIgnored var pathSatisfied = true
     @ObservationIgnored var pathRoute: String?
     /// Bumped on each network change or wake, so a check that straddles one isn't published as current.

@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ProtectionDashboard: View {
     @Environment(Monitor.self) private var monitor
-    @State private var result: PreflightResult?
+    @State private var lastCheck: (result: PreflightResult, path: Int, ip: String?)?
     @State private var details = false
     private var filter: SensitiveApps { monitor.sensitiveApps }
     let addApps: (() -> Void)?
@@ -26,6 +26,7 @@ struct ProtectionDashboard: View {
                 ForEach(report.signals) { signal in
                     LabeledContent(signal.id) {
                         StatusBadge(tone: signal.tone, text: signal.detail)
+                            .help(signal.id == "DNS" ? monitor.leak.dns.message : signal.detail)
                     }
                 }
             } label: {
@@ -37,7 +38,9 @@ struct ProtectionDashboard: View {
             } label: {
                 if filter.preflighting {
                     StatusBadge(tone: .loading, text: "Checking the connection...")
-                } else if let result, !result.passed || report.passed {
+                } else if let lastCheck, lastCheck.path == monitor.pathChanges, lastCheck.ip == monitor.geo.location?.ip,
+                          !lastCheck.result.passed || report.passed {
+                    let result = lastCheck.result
                     Label(result.message, systemImage: result.passed ? "checkmark.circle" : "exclamationmark.triangle")
                         .font(.callout).foregroundStyle(result.passed ? Color.secondary : Tone.warning.textColor)
                 } else {
@@ -155,10 +158,11 @@ struct ProtectionDashboard: View {
 
     private func check(_ id: String?) {
         details = true
-        result = nil
+        lastCheck = nil
+        let path = monitor.pathChanges
         Task {
-            if let id { result = await monitor.launchProtectedApp(id) }
-            else { result = await monitor.runPreflight() }
+            let result = if let id { await monitor.launchProtectedApp(id) } else { await monitor.runPreflight() }
+            lastCheck = (result, path, monitor.geo.location?.ip)
         }
     }
 }

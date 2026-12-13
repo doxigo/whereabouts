@@ -42,6 +42,11 @@ import Foundation
     firewall = KillSwitchStatus()
     leak.dns.state = .inconclusive
     check(!passes(), "inconclusive DNS blocks protected launch")
+    leak.dns.reason = "DNS path unknown"
+    let unresolved = PreflightReport(settings: settings, geo: geo, leak: leak, zone: "Europe/Oslo",
+                                     locationCurrent: true, diagnosticsCurrent: true, firewall: firewall)
+    check(unresolved.failed?.state == .waiting && unresolved.failed?.detail == leak.dns.reason,
+          "unverified DNS explains why preflight is waiting without reporting a confirmed leak")
     settings.dnsCheck = false
     check(passes(), "disabled DNS does not require evidence")
     leak.udp.state = .differs

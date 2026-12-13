@@ -393,11 +393,11 @@ func networkKey(_ ip: String) -> String {
 /// Geolocate any address (leak checks). HTTPS first — a leak verdict shouldn't rest on plaintext.
 /// Kept an hour per network: the leak checks ask about the same few every minute, and only
 /// read the place and provider, which the whole network shares.
-@MainActor func geolocate(_ ip: String) async -> Location? {
+@MainActor func geolocate(_ ip: String, allowFallback: Bool = true) async -> Location? {
     let key = networkKey(ip)
     if let hit = geolocated[key], hit.at.timeIntervalSinceNow > -3600 { return hit.location }
     var location = try? await fetchIpWho(ip)
-    if location == nil { location = try? await fetchIpApi(ip) }
+    if location == nil && allowFallback { location = try? await fetchIpApi(ip) }
     guard let location, location.ip == ip else { return nil }
     if geolocated.count >= 256 { geolocated.removeAll(keepingCapacity: true) }
     geolocated[key] = (Date(), location)

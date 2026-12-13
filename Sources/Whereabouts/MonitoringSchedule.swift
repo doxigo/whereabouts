@@ -29,7 +29,7 @@ extension Monitor {
     func startLeakSchedule() {
         leakSchedule?.cancel()
         leakSchedule = nil
-        guard settings.dnsCheck || settings.ipv6Check || settings.udpCheck else {
+        guard needsLeakEvidence else {
             Task { await checkLeaks() }
             return
         }
@@ -38,8 +38,10 @@ extension Monitor {
             while !Task.isCancelled {
                 guard let self else { return }
                 // Restarting the timer must not cancel an in-flight probe or strand its waiters.
-                if !leakInFlight && !sensitiveApps.preflighting && !isCheckingAll {
-                    Task { await self.checkLeaks() }
+                Task {
+                    if !self.leakInFlight && !self.sensitiveApps.preflighting && !self.isCheckingAll && self.geo.kind != .checking {
+                        await self.checkLeaks()
+                    }
                 }
                 deadline += .seconds(60)
                 if deadline <= .now { deadline = .now + .seconds(60) }
@@ -87,7 +89,7 @@ extension Monitor {
         _ = await checkGeo()
         prepareSleepHold()
         guard !Task.isCancelled else { return }
-        if leakSchedule == nil && (settings.dnsCheck || settings.ipv6Check || settings.udpCheck) { startLeakSchedule() }
+        if leakSchedule == nil && needsLeakEvidence { startLeakSchedule() }
         guard diagnosticsTask == nil else { return }
         diagnosticsTask = Task {
             defer { diagnosticsTask = nil }
@@ -96,10 +98,12 @@ extension Monitor {
     }
 
     func checkAll() async {
+        let generation = pathChanges
         isCheckingAll = true
         defer { isCheckingAll = false }
         // The leak checks compare against the IPv4 exit, so refresh that first.
         _ = await checkGeo()
+        guard generation == pathChanges, !Task.isCancelled else { return }
         async let r: Void = checkReach()
         async let s: Void = checkSite()
         async let l: Void = checkLeaks()
@@ -111,9 +115,9 @@ extension Monitor {
         return path.supportsIPv6 && canRouteIPv6()
     }
 
-    /// VPN connect/disconnect or Wi-Fi switch. NWPathMonitor reports the change;
-    /// a short debounce absorbs the burst of updates one switch produces.
     func startNetworkWatch() {
+        configurationWatch = NetworkConfigurationWatch { [weak self] in self?.networkChanged() }
+        if configurationWatch == nil { log.warning("Network configuration notifications unavailable") }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
@@ -126,28 +130,41 @@ extension Monitor {
                 guard route != self.pathRoute else { return }
                 defer { self.pathRoute = route }
                 guard self.pathRoute != nil else { return }
-                self.markChecking()
-                self.netDebounce?.cancel()
-                self.netDebounce = Task {
-                    try? await Task.sleep(for: .seconds(1))
-                    guard !Task.isCancelled else { return }
-                    log.info("Network change — re-checking")
-                    self.recheckConnectivity()
-                }
+                self.networkChanged()
             }
         }
         monitor.start(queue: DispatchQueue(label: "path-monitor"))
         pathMonitor = monitor
     }
 
+    /// Revoke the old result immediately. Let VPN, route and DNS notifications settle before probing.
+    func networkChanged() {
+        markChecking()
+        netDebounce = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.recheckConnectivity()
+        }
+    }
+
     /// The last answer may belong to the old route: status.json says "checking" until the
     /// re-check lands, so no reader acts on a stale "safe" after the VPN drops.
     func markChecking(_ reason: String = "Network route changed.") {
+        netDebounce?.cancel()
+        wakeTask?.cancel()
         sensitiveApps.approval(nil, interval: settings.intervalMs)
         pathChanges += 1
         protection.invalidate()
         vpnLookup = nil
         geo = GeoStatus(checkedAt: Date())
+        // A provider timeout on the previous route must not hold up the new one.
+        geoInFlight = false
+        geoWaiters.forEach { $0.resume(returning: geo) }
+        geoWaiters = []
+        leakInFlight = false
+        leakRecheckQueued = false
+        leakWaiters.forEach { $0.resume() }
+        leakWaiters = []
         site = settings.browserWatch ? SiteWatchStatus(state: .noLocation, message: "Waiting for your location…") : SiteWatchStatus()
         automaticProfileID = nil
         leak = LeakStatus()
@@ -191,8 +208,13 @@ extension Monitor {
                 if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
                 if Task.isCancelled { return }
                 let status = await checkGeo()
-                if status.kind != .unknown && status.kind != .offline {
-                    await checkReach()
+                guard !Task.isCancelled else { return }
+                if status.kind == .safe || status.kind == .violation {
+                    async let reach: Void = checkReach()
+                    if needsLeakEvidence && !kill.active && leakCheckedAt == nil && !leakInFlight {
+                        await checkLeaks()
+                    }
+                    await reach
                     return
                 }
             }

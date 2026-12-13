@@ -6,23 +6,24 @@ extension Monitor {
     /// One location check: evaluate, record history, alert, maybe engage the kill switch.
     @discardableResult
     func checkGeo() async -> GeoStatus {
+        let pathAtStart = pathChanges
         if settings.strictProtection && geo.kind != .safe { await reconcileProtection() }
         if let verificationTask, !verificationTask.isCancelled { await verificationTask.value }
+        guard pathAtStart == pathChanges, !Task.isCancelled else { return geo }
         if geoInFlight {
-            geoRecheckQueued = true
             return await withCheckedContinuation { geoWaiters.append($0) }
         }
         geoInFlight = true
-        let pathAtStart = pathChanges
         defer {
-            geoInFlight = false
-            if geoRecheckQueued {
-                geoRecheckQueued = false
-                let waiters = geoWaiters
-                geoWaiters = []
-                Task {
-                    let result = await checkGeo()
-                    waiters.forEach { $0.resume(returning: result) }
+            if pathAtStart == pathChanges {
+                geoInFlight = false
+                if geoRecheckQueued {
+                    let waiters = geoWaiters
+                    geoWaiters = []
+                    Task {
+                        let result = pathAtStart == pathChanges ? await checkGeo() : geo
+                        waiters.forEach { $0.resume(returning: result) }
+                    }
                 }
             }
         }

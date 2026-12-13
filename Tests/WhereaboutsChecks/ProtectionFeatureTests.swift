@@ -308,7 +308,8 @@ import AppFilterPolicy
         return LeakStatus(udp: ExitCheck(state: .ok, message: "probe \(probes)"))
     }
     await leaks.checkLeaks()
-    check(probes == 2 && !leaks.leakInFlight, "route changes invalidate in-flight leak probes and release the check lock")
+    check(probes == 1 && !leaks.leakInFlight && leaks.leakCheckedAt == nil,
+          "a stale probe releases its slot without probing a new route before its IPv4 check")
 
     let failure = Monitor(settings: settings, history: [], testing: true)
     failure.verificationFirewall = { _ in throw ShellError(status: 1, output: "old helper") }
