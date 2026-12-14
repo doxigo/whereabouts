@@ -45,7 +45,10 @@ extension Monitor {
         if let lookup { sample = await lookup() }
         else { sample = await lookupExit(settings: settings, vpn: service) }
         guard pathChanges == pathAtStart, !Task.isCancelled else { return geo }
-        if sample == nil { sensitiveApps.approval(nil, interval: settings.intervalMs) }
+        if sample == nil {
+            sensitiveApps.approval(nil, interval: settings.intervalMs)
+            if !testing { AlibiHost.publish(nil) }
+        }
         if let (location, source) = sample {
             if automatic {
                 automaticProfileID = matchingProfile(settings.connectionProfiles, ip: location.ip, vpn: service)?.id
@@ -84,7 +87,7 @@ extension Monitor {
                 if source == .custom { recordProtection("Confirmation", "Waiting for a repeated result from the custom provider.") }
                 else { recordProtection("Confirmation", "Independent provider \(confirmed ? "confirmed" : "did not confirm") this violation for \(location.ip ?? "unknown IP").") }
             }
-            status = GeoStatus(kind: verdict.kind, location: location, checkedAt: Date(),
+            status = GeoStatus(kind: verdict.kind, location: location.metadataIssue == nil ? location : nil, checkedAt: Date(),
                                message: confirmed == false ? verdict.message + (source == .custom ? " Waiting for another matching check." : " The second provider did not confirm this result.") : verdict.message,
                                confirmed: confirmed, vpnName: vpnName)
         } else if kill.active {
@@ -123,7 +126,7 @@ extension Monitor {
         geo = status
         let permitted = permitsSensitiveApps(status.kind, location: status.location, settings: effectiveSettings)
         sensitiveApps.approval(permitted ? lookupStarted : nil, interval: settings.intervalMs)
-        if !testing, !settings.privacyMode, let location = status.location { AlibiHost.publish(location) }
+        if !testing, !settings.privacyMode, sample != nil { AlibiHost.publish(status.verifiedLocation) }
         publishStatus(status)
 
         let code = status.location?.countryCode
@@ -163,7 +166,7 @@ extension Monitor {
         if !testing, baselineChanged, !sensitiveApps.preflighting, !isCheckingAll, leakSchedule != nil, !kill.active { startLeakSchedule() }
         if !testing {
             rereadAlibiWish()
-            if settings.matchTimeZone { Task { await syncTimeZone() } }
+            if settings.matchingSystemSettings { Task { await syncTimeZone() } }
         }
         return status
     }

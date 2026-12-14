@@ -39,9 +39,9 @@ enum TimeZoneHelper {
 
     static let teardownScript = """
     #!/bin/bash
+    set -eu
     /bin/rm -f \(Privileged.q(sudoersPath)) \(Privileged.q(helperPath))
-    /bin/rmdir \(Privileged.q(Privileged.appDir)) 2>/dev/null
-    exit 0
+    /bin/rmdir \(Privileged.q(Privileged.appDir)) 2>/dev/null || true
     """
 
     static func set(_ zone: String) async throws {
@@ -106,117 +106,130 @@ func regionLocale(_ identifier: String, _ code: String) -> String {
 
 extension Monitor {
     func refreshSystemTimeZone() {
-        NSTimeZone.resetSystemTimeZone()
-        let zone = TimeZone.current.identifier
+        let zone = systemAccess.zone()
         if zone != systemTimeZone { systemTimeZone = zone }
     }
 
-    /// Toggled from Settings. Turning it on asks for the admin password once.
-    func setMatchTimeZone(_ on: Bool) async {
-        guard !settingsNeedRecovery, on != settings.matchTimeZone else { return }
-        refreshSystemTimeZone()
-        guard on else {
-            update { $0.matchTimeZone = false }
-            AlibiHost.publishSystem(nil) // Alibi takes the zone back
-            // Go home silently first, so canceling the removal prompt still leaves the right zone.
-            if let home = settings.homeTimeZone, home != systemTimeZone { try? await TimeZoneHelper.set(home) }
-            if let home = settings.homeRegion, home != RegionPref.current { _ = RegionPref.set(home) }
-            refreshSystemTimeZone()
-            timeZoneError = nil
-            do {
-                try await Privileged.run(TimeZoneHelper.teardownScript, prompt: "Whereabouts needs your admin password to remove its time zone helper.")
-            } catch {
-                if !Privileged.isUserCanceled(error) { log.error("Time zone helper removal failed: \(error.localizedDescription)") }
-            }
-            return
-        }
-        guard let user = Privileged.sudoUser() else {
-            timeZoneError = "Your account name can't be used in a sudo rule, so the time zone can't be managed."
-            return
-        }
-        do {
-            try await Privileged.run(TimeZoneHelper.setupScript(user: user),
-                                     prompt: "Whereabouts needs your admin password once so it can change your Mac's time zone to match your connection. It won't ask again.")
-        } catch {
-            if !Privileged.isUserCanceled(error) { log.error("Time zone helper setup failed: \(error.localizedDescription)") }
-            timeZoneError = "Setup was canceled or failed — matching the time zone needs a one-time admin password."
-            return
-        }
-        timeZoneError = nil
-        // The zone in use right now is "home" unless one was already picked.
-        let home = settings.homeTimeZone ?? systemTimeZone
-        update { $0.matchTimeZone = true; $0.homeTimeZone = home }
-    }
-
-    /// Point the Mac at the zone and region the current connection, or Alibi's cover, calls for, if it isn't already.
     func syncTimeZone() async {
-        guard settings.matchTimeZone else { AlibiHost.publishSystem(nil); return }
-        let location = geo.kind == .safe || geo.kind == .violation ? geo.location : nil
-        // On a VPN, follow the exit. Off it, IP geolocation is only approximate,
-        // so the real answer is home.
-        let onVpn = followsConnectionZone(location: location, vpnName: geo.vpnName)
-        let wish = alibiPlace
-        syncRegion(wish: wish, location: location, onVpn: onVpn)
-        guard let home = settings.homeTimeZone, !TimeZoneHelper.automaticIsOn else { AlibiHost.publishSystem(nil); return }
-        // No answer yet (offline, or between checks) and no place from Alibi: the Mac stays where it is,
-        // and Alibi keeps what it was told, rather than hearing "none" now and the zone again in a minute.
-        guard let target = timeZoneTarget(wish: wish, exitZone: location?.timeZone, onVpn: onVpn, connectionKnown: location != nil, home: home)
-        else { return }
-        // Alibi's zones were already checked the helper's way (AlibiWish.zone). An exit zone the helper
-        // can't set still fails loudly, with the error and the warning, as it always has.
-        guard TimeZone(identifier: target) != nil else { AlibiHost.publishSystem(nil); return }
-        guard !timeZoneInFlight else { return }
-        refreshSystemTimeZone()
-        guard target != systemTimeZone else { timeZoneError = nil; AlibiHost.publishSystem(target); return }
-
-        timeZoneInFlight = true
-        defer { timeZoneInFlight = false }
-        do {
-            try await TimeZoneHelper.set(target)
-            refreshSystemTimeZone()
-            if systemTimeZone == target {
-                timeZoneError = nil
-                AlibiHost.publishSystem(target)
-                notify("Time zone changed", target == home
-                    ? "Mac time zone set back to your home zone, \(target)."
-                    : target == wish?.zone ? "Mac time zone set to \(target), Alibi's location."
-                    : "Mac time zone set to \(target) to match your connection.")
-            } else {
-                // The helper checked its own work, so the app is reading something else (an inherited TZ
-                // did once). Announcing the change would repeat at every check: fail, so the warning shows.
-                AlibiHost.publishSystem(nil)
-                timeZoneError = "The time zone was set to \(zoneName(target)), but Whereabouts still reads \(zoneName(systemTimeZone))."
-                log.error("Time zone set to \(target), but it reads \(self.systemTimeZone)")
-            }
-        } catch {
-            AlibiHost.publishSystem(nil)
-            timeZoneError = "Couldn't change the time zone — the helper may be missing. Turn the setting off and on again to reinstall it."
-            log.error("Time zone change failed: \(error.localizedDescription)")
+        guard !Demo.enabled, !settingsNeedRecovery, !changingMatching, settings.matchingSystemSettings else { return }
+        if let matchingTask {
+            matchingQueued = true
+            await matchingTask.value
+            return
         }
-        // Alibi's place may have moved while the helper ran, when a sync returns early: catch up once
-        // this one is done (the task runs after `defer` clears the flag), rather than at the next check.
-        if alibiPlace != wish { Task { await syncTimeZone() } }
+        let task = Task {
+            repeat {
+                matchingQueued = false
+                await matchCurrentConnection()
+            } while matchingQueued && !changingMatching
+            matchingTask = nil
+        }
+        matchingTask = task
+        await task.value
     }
 
-    private func syncRegion(wish: AlibiWish?, location: Location?, onVpn: Bool) {
-        guard let current = RegionPref.current else { return }
-        // The region in use the first time this runs is home, as with the zone.
-        let home = settings.homeRegion ?? current
-        if settings.homeRegion == nil { update { $0.homeRegion = home } }
-        guard let target = regionTarget(wish: wish, exitCountry: location?.countryCode, onVpn: onVpn,
-                                        connectionKnown: location != nil, home: home),
-              target != current else { return }
-        let name = Countries.name(target) ?? target
-        guard RegionPref.set(target) else { log.error("Region change failed"); return }
-        notify("Region changed", target == home ? "Mac region set back to your home region, \(name)."
-            : target == wish?.country ? "Mac region set to \(name), Alibi's location."
+    private func matchCurrentConnection() async {
+        guard !changingMatching, storageError == nil, captureOriginals() else { return }
+        let path = pathChanges, location = geo.verifiedLocation, wish = alibiPlace
+        let onVpn = followsConnectionZone(location: location, vpnName: geo.vpnName)
+        let home = settings.homeTimeZone ?? originals.zone
+        let homeRegion = settings.homeRegion ?? originals.region
+        let automatic = systemAccess.automatic()
+        let zone = settings.matchTimeZone && !automatic ? home.flatMap {
+            timeZoneTarget(wish: wish, exitZone: location?.timeZone, onVpn: onVpn, connectionKnown: location != nil, home: $0)
+        } : nil
+        let region = settings.matchRegion ? homeRegion.flatMap {
+            regionTarget(wish: wish, exitCountry: location?.countryCode, onVpn: onVpn, connectionKnown: location != nil, home: $0)
+        } : nil
+
+        func current() -> Bool {
+            !changingMatching && path == pathChanges && location == geo.verifiedLocation && wish == alibiPlace
+                && home == (settings.homeTimeZone ?? originals.zone) && homeRegion == (settings.homeRegion ?? originals.region)
+                && onVpn == followsConnectionZone(location: location, vpnName: geo.vpnName)
+                && (zone == nil || !systemAccess.automatic())
+        }
+        func verified() async -> Bool {
+            guard current() else { return false }
+            guard wish?.zone == nil, let location else { return true }
+            let result = await systemAccess.checkExit(location, settings.customLookupURL)
+            guard current() else { return false }
+            if result == .current { return true }
+            matchingVerificationError = "Waiting for a stable public IP before changing your Mac settings."
+            if result == .changed {
+                markChecking("The exit changed during system settings verification.")
+                // A rotating proxy can give every request a different IP.
+                if !testing, lastExitMismatch.map({ $0.duration(to: .now) >= .seconds(30) }) ?? true {
+                    lastExitMismatch = .now
+                    recheckConnectivity()
+                }
+            }
+            return false
+        }
+
+        refreshSystemTimeZone()
+        let previous = systemTimeZone
+        let changeZone = zone.map { !sameTimeZone(previous, $0) } ?? false
+        let currentRegion = systemAccess.region()
+        if currentRegion != systemRegion { systemRegion = currentRegion }
+        let changeCountry = region.map { currentRegion != $0 } ?? false
+        if region != nil && !changeCountry { regionError = nil }
+        if changeZone || changeCountry {
+            guard await verified() else {
+                if !testing { AlibiHost.publishSystem(nil) }
+                return
+            }
+        }
+        if zone != nil || region != nil { matchingVerificationError = nil }
+        if let zone {
+            var failed = false
+            if changeZone {
+                do {
+                    guard TimeZoneHelper.accepts(zone) else { throw CocoaError(.fileReadInvalidFileName) }
+                    try await systemAccess.setZone(zone)
+                } catch { failed = true }
+                refreshSystemTimeZone()
+                guard await verified() else {
+                    if !testing { AlibiHost.publishSystem(nil) }
+                    refreshSystemTimeZone()
+                    if !changingMatching, sameTimeZone(systemTimeZone, zone), !systemAccess.automatic() {
+                        await undoStaleChange(previous)
+                    }
+                    return
+                }
+                refreshSystemTimeZone()
+            }
+            if failed || !sameTimeZone(systemTimeZone, zone) {
+                if !testing { AlibiHost.publishSystem(nil) }
+                timeZoneError = "Couldn't confirm \(zoneName(zone)). Turn time zone matching off and on to repair the helper."
+            } else {
+                timeZoneError = nil
+                if !testing { AlibiHost.publishSystem(systemTimeZone) }
+                if changeZone {
+                    notify("Time zone changed", zone == home ? "Mac time zone set back to your home zone, \(zone)."
+                        : zone == wish?.zone ? "Mac time zone set to \(zone), Alibi's location."
+                        : "Mac time zone set to \(zone) to match your connection.")
+                }
+            }
+        } else if !testing { AlibiHost.publishSystem(nil) }
+
+        guard current(), let region, changeCountry, changeRegion(to: region) else { return }
+        let name = Countries.name(region) ?? region
+        notify("Region changed", region == homeRegion ? "Mac region set back to your home region, \(name)."
+            : region == wish?.country ? "Mac region set to \(name), Alibi's location."
             : "Mac region set to \(name) to match your connection.")
+    }
+
+    private func undoStaleChange(_ previous: String) async {
+        do {
+            try await systemAccess.setZone(previous)
+            refreshSystemTimeZone()
+            guard sameTimeZone(systemTimeZone, previous) else { throw CocoaError(.fileWriteUnknown) }
+        } catch { timeZoneError = "The connection changed and the previous time zone couldn't be restored." }
     }
 }
 
-/// Alibi's place, for the Mac to follow: only while matching is on and asked to follow Alibi too.
 func followedPlace(_ wish: AlibiWish?, _ s: AppSettings) -> AlibiWish? {
-    s.matchTimeZone && s.followAlibi ? wish : nil
+    s.matchingSystemSettings && s.followAlibi && !s.privacyMode ? wish : nil
 }
 
 func followsConnectionZone(location: Location?, vpnName: String?) -> Bool {
@@ -251,7 +264,7 @@ extension Monitor {
     }
 
     func keepOnHomeTime(_ app: NSRunningApplication, justLaunched: Bool) async {
-        guard settings.matchTimeZone, let home = settings.homeTimeZone, app != .current,
+        guard settings.matchTimeZone, let home = settings.homeTimeZone, app != .current, firefoxSessions[app.processIdentifier] == nil,
               let id = app.bundleIdentifier, settings.homeTimeApps.contains(id), let url = app.bundleURL else { return }
         guard !isOwnReopen(id, pid: app.processIdentifier, reopening: homeTimeReopening, opened: homeTimeOpened),
               offHomeTime(processEnvironment(app.processIdentifier), home: home, justLaunched: justLaunched) else { return }

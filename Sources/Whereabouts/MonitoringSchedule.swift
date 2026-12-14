@@ -174,6 +174,7 @@ extension Monitor {
         publishStatus(geo)
         recordProtection("Connection", reason)
         if !testing {
+            AlibiHost.publish(nil)
             prepareSleepHold()
             if settings.strictProtection { Task { await reconcileProtection() } }
         }

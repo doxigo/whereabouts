@@ -266,6 +266,19 @@ enum Provider: String {
 
 private func string(_ d: [String: Any], _ key: String) -> String? { d[key] as? String }
 
+private func coordinate(_ value: Any?) throws -> Double? {
+    guard let value, !(value is NSNull) else { return nil }
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { throw HTTPError(status: -2) }
+    return number.doubleValue
+}
+
+private func providerZone(_ value: Any?, nested: Bool = false) throws -> String? {
+    guard let value, !(value is NSNull) else { return nil }
+    let name: Any? = nested ? (value as? [String: Any])?["id"] : value
+    guard let zone = name as? String else { throw HTTPError(status: -2) }
+    return zone
+}
+
 /// ipapi.co is an independent HTTPS fallback. Neither provider's free tier supplies VPN flags.
 func fetchIpApi(_ ip: String? = nil) async throws -> Location {
     let path = ip.map { $0 + "/" } ?? ""
@@ -278,8 +291,8 @@ func parseIpApi(_ d: [String: Any]) throws -> Location {
           let country = string(d, "country_code"), country.count == 2 else { throw HTTPError(status: -2) }
     return Location(ip: ip, country: string(d, "country_name"), countryCode: country.uppercased(),
                     region: string(d, "region"), city: string(d, "city"), isp: string(d, "org"),
-                    asn: string(d, "asn").flatMap(asNumber), timeZone: string(d, "timezone"),
-                    lat: d["latitude"] as? Double, lon: d["longitude"] as? Double)
+                    asn: string(d, "asn").flatMap(asNumber), timeZone: try providerZone(d["timezone"]),
+                    lat: try coordinate(d["latitude"]), lon: try coordinate(d["longitude"]))
 }
 
 /// ipwho.is over HTTPS — no VPN detection.
@@ -295,8 +308,8 @@ func parseIpWho(_ d: [String: Any]) throws -> Location {
     return Location(ip: ip, country: string(d, "country"),
                     countryCode: country.uppercased(), region: string(d, "region"), city: string(d, "city"),
                     isp: string(connection, "isp") ?? string(connection, "org"), asn: connection["asn"] as? Int, isVpn: nil,
-                    timeZone: (d["timezone"] as? [String: Any]).flatMap { string($0, "id") },
-                    lat: d["latitude"] as? Double, lon: d["longitude"] as? Double)
+                    timeZone: try providerZone(d["timezone"], nested: true),
+                    lat: try coordinate(d["latitude"]), lon: try coordinate(d["longitude"]))
 }
 
 /// ipinfo.io, the third: ipapi.co turns away a VPN's shared addresses as rate-limited, which left ipwho.is alone.
@@ -309,11 +322,17 @@ func parseIpInfo(_ d: [String: Any]) throws -> Location {
     guard let ip = string(d, "ip"), isIPAddress(ip), let country = string(d, "country"), country.count == 2 else { throw HTTPError(status: -2) }
     // "AS9009 M247 Europe SRL", and "53.4809,-2.2374".
     let org = string(d, "org"), asn = org.flatMap(asNumber)
-    let place = (string(d, "loc") ?? "").split(separator: ",").compactMap { Double($0) }
+    var place: (lat: Double, lon: Double)?
+    if let raw = d["loc"], !(raw is NSNull) {
+        guard let text = raw as? String else { throw HTTPError(status: -2) }
+        let parts = text.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 2, let lat = Double(parts[0]), let lon = Double(parts[1]) else { throw HTTPError(status: -2) }
+        place = (lat, lon)
+    }
     return Location(ip: ip, country: Countries.name(country.uppercased()), countryCode: country.uppercased(),
                     region: string(d, "region"), city: string(d, "city"),
                     isp: asn == nil ? org : org?.split(separator: " ").dropFirst().joined(separator: " "), asn: asn,
-                    timeZone: string(d, "timezone"), lat: place.count == 2 ? place[0] : nil, lon: place.count == 2 ? place[1] : nil)
+                    timeZone: try providerZone(d["timezone"]), lat: place?.lat, lon: place?.lon)
 }
 
 func isIPAddress(_ text: String) -> Bool { IPv4Address(text) != nil || IPv6Address(text) != nil }
@@ -326,15 +345,20 @@ func lookupExit(settings: AppSettings, vpn: String? = nil) async -> (Location, P
         return (location, .custom)
     }
     // A fresh IP echo checks the route every time; cache only that exact IP's metadata.
+    guard let ip = await publicIPv4() else { return nil }
+    var rules = settings
+    if rules.automaticProfiles {
+        rules.activeProfileID = matchingProfile(rules.connectionProfiles, ip: ip, vpn: vpn)?.id
+    }
+    return await exitMetadata(ip, settings: rules)
+}
+
+func publicIPv4() async -> String? {
     for host in exitEchoHosts {
         guard let data = try? await fetchData("https://\(host)", timeout: 5),
               let ip = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
               IPv4Address(ip) != nil else { continue }
-        var rules = settings
-        if rules.automaticProfiles {
-            rules.activeProfileID = matchingProfile(rules.connectionProfiles, ip: ip, vpn: vpn)?.id
-        }
-        return await exitMetadata(ip, settings: rules)
+        return ip
     }
     return nil
 }
@@ -345,6 +369,7 @@ func lookupExit(settings: AppSettings, vpn: String? = nil) async -> (Location, P
 
 @MainActor private func exitMetadata(_ ip: String, settings: AppSettings) async -> (Location, Provider)? {
     func needsMoreMetadata(_ location: Location) -> Bool {
+        if location.metadataIssue != nil { return true }
         if settings.connectionProfilesEnabled, settings.activeProfile == nil { return false }
         return evaluateLocation(location, settings).kind == .unknown
     }
@@ -368,7 +393,7 @@ func confirmLocationViolation(_ primary: Location, source: Provider, reason: Vio
     // The first other provider to answer decides: one that's down or rate-limited is no opinion.
     var answer: Location?
     for other in Provider.builtIns where other != source && answer == nil { answer = try? await other.fetch(ip) }
-    guard let second = answer, second.ip == ip, second.countryCode == primary.countryCode else { return false }
+    guard let second = answer, second.metadataIssue == nil, second.ip == ip, second.countryCode == primary.countryCode else { return false }
     if reason == .isp {
         guard let isp = second.isp else { return false }
         return !ispMatches(isp, settings.expectedIsps)
@@ -397,8 +422,8 @@ func networkKey(_ ip: String) -> String {
     let key = networkKey(ip)
     if let hit = geolocated[key], hit.at.timeIntervalSinceNow > -3600 { return hit.location }
     var location = try? await fetchIpWho(ip)
-    if location == nil && allowFallback { location = try? await fetchIpApi(ip) }
-    guard let location, location.ip == ip else { return nil }
+    if allowFallback && (location == nil || location?.metadataIssue != nil) { location = try? await fetchIpApi(ip) }
+    guard let location, location.ip == ip, location.metadataIssue == nil else { return nil }
     if geolocated.count >= 256 { geolocated.removeAll(keepingCapacity: true) }
     geolocated[key] = (Date(), location)
     return location

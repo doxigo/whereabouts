@@ -10,7 +10,12 @@ import UserNotifications
 @MainActor @Observable
 final class Monitor {
     private(set) var settings: AppSettings
-    var geo = GeoStatus()
+    var geo = GeoStatus() {
+        didSet {
+            if oldValue.location != geo.location { showPublicIP = false }
+        }
+    }
+    var showPublicIP = false
     var reach: [ReachResult] = []
     var site = SiteWatchStatus()
     /// The last site read from a browser tab. `site.host` clears once Settings is in front; this is what Settings offers.
@@ -18,6 +23,8 @@ final class Monitor {
     var leak = LeakStatus()
     var kill = KillSwitchStatus()
     let sensitiveApps = SensitiveApps()
+    var firefoxSessions: [pid_t: FirefoxSession] = [:]
+    var firefoxCleanupError: String?
     var storageError: String?
     var timelineError: String?
     var sharingError: String?
@@ -43,7 +50,13 @@ final class Monitor {
     /// Alerts and the kill switch stand down until then, for turning the VPN off on purpose.
     private(set) var pausedUntil: Date?
     var systemTimeZone = TimeZone.current.identifier
+    var systemRegion = RegionPref.current
     var timeZoneError: String?
+    var regionError: String?
+    var matchingVerificationError: String?
+    var restoreError: String?
+    var originals = SystemOriginals()
+    var changingMatching = false
     var computerName = ComputerName.current()
     var renameError: String?
     /// Alibi's All sites cover, as its host last heard it.
@@ -68,7 +81,10 @@ final class Monitor {
     @ObservationIgnored var leakProbe: ((Location?) async -> LeakStatus)?
     @ObservationIgnored let firewallControl = FirewallControl()
     @ObservationIgnored var killInFlight = false
-    @ObservationIgnored var timeZoneInFlight = false
+    @ObservationIgnored var systemAccess = SystemAccess()
+    @ObservationIgnored var matchingTask: Task<Void, Never>?
+    @ObservationIgnored var matchingQueued = false
+    @ObservationIgnored var lastExitMismatch: ContinuousClock.Instant?
     /// Apps on the home-time list being quit and reopened now, by bundle ID.
     @ObservationIgnored var homeTimeReopening: Set<String> = []
     /// The copy of each app this app opened on home time, by bundle ID.
@@ -149,8 +165,15 @@ final class Monitor {
         timelineError = activity?.warning
         settingsNeedRecovery = config?.needsRecovery ?? false
         alibiWish = local && !self.settings.privacyMode ? AlibiHost.readWish() : nil
+        if local {
+            loadOriginals()
+            if self.settings.matchingSystemSettings && !settingsNeedRecovery && storageError == nil {
+                _ = captureOriginals()
+            }
+        }
         self.timelineWriter?.onError = { [weak self] message in self?.timelineError = message }
         if testing {
+            systemAccess = .disabled
             lookup = { nil }
             reachability = { false }
             reachProbe = { _, _, _ in nil }
@@ -173,6 +196,7 @@ final class Monitor {
     func start() {
         if Demo.enabled { Demo.apply(to: self); return }
         Task { await sensitiveApps.start(monitor: self) }
+        watchFirefoxSessions()
         pruneActivity()
         configureSharing()
         if !settingsNeedRecovery { syncLoginItem() }
@@ -201,6 +225,9 @@ final class Monitor {
         }
         NotificationCenter.default.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshSystemTimeZone(); self?.refreshProtectedLaunches() }
+        }
+        NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.systemRegion = RegionPref.current }
         }
         // Not didLaunchApplicationNotification: it skips menu-bar apps (LSUIElement), and this list doesn't.
         launchWatch = NSWorkspace.shared.observe(\.runningApplications, options: [.new]) { [weak self] _, change in
@@ -285,8 +312,8 @@ final class Monitor {
         }
         if old.holdOnWake != next.holdOnWake || old.killSwitch != next.killSwitch || old.strictProtection != next.strictProtection { prepareSleepHold() }
         if diagnosticsChanged { startLeakSchedule() }
-        if next.matchTimeZone && (!old.matchTimeZone || old.homeTimeZone != next.homeTimeZone || old.homeRegion != next.homeRegion
-            || old.followAlibi != next.followAlibi) {
+        if !changingMatching, next.matchingSystemSettings && (old.homeTimeZone != next.homeTimeZone || old.homeRegion != next.homeRegion
+            || old.followAlibi != next.followAlibi || old.privacyMode != next.privacyMode) {
             Task { await syncTimeZone() }
         }
         if next.matchTimeZone && (!old.matchTimeZone || old.homeTimeZone != next.homeTimeZone || old.homeTimeApps != next.homeTimeApps) {
@@ -329,7 +356,7 @@ final class Monitor {
     }
 
     private func alibiWishChanged() {
-        if rereadAlibiWish() && settings.matchTimeZone && settings.followAlibi { Task { await syncTimeZone() } }
+        if rereadAlibiWish() && settings.matchingSystemSettings && settings.followAlibi { Task { await syncTimeZone() } }
     }
 
     /// Reads Alibi's cover from its hosts' files again, and says whether it changed. Each check does

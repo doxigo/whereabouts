@@ -163,7 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             (label, disabled ? nil : value, tone == .error || tone == .warning ? tone : nil)
         }
         let rows: [(String, String?, Tone?)] = [
-            ("IP", loc?.ip, nil),
+            ("IP", m.showPublicIP ? loc?.ip : nil, nil),
             ("Provider", loc?.isp, nil),
             ("VPN", m.geo.vpnName ?? loc?.isVpn.map { $0 ? "Detected" : "Not detected" }, nil),
             check("DNS", disabled: m.leak.dns.state == .off, m.leak.dns.label, m.leak.dns.state.tone),
@@ -216,6 +216,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         menu.addItem(.separator())
         menu.addItem(action("Check Now", "arrow.clockwise") { Task { await m.checkAll() } })
+        if let ip = m.geo.location?.ip {
+            menu.addItem(action(m.showPublicIP ? "Hide Public IP" : "Show Public IP", m.showPublicIP ? "eye.slash" : "eye") { [weak self] in
+                guard m.geo.location?.ip == ip else { return }
+                m.showPublicIP.toggle()
+                if m.showPublicIP { self?.showStatus() }
+            })
+        }
         if let until = m.pausedUntil {
             menu.addItem(disabled: "Paused until \(until.formatted(date: .omitted, time: .shortened))")
             menu.addItem(action("Resume Now", "play.circle") { m.resume() })
@@ -354,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Frees a closed window and its SwiftUI views; the next open builds them again.
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
-        if window === statusWindow { statusWindow = nil }
+        if window === statusWindow { monitor.showPublicIP = false; statusWindow = nil }
         if window === settingsWindow {
             settingsWindow = nil
             NSApp.setActivationPolicy(.accessory)

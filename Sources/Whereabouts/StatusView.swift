@@ -43,6 +43,9 @@ struct StatusView: View {
                     .help("Settings")
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            m.showPublicIP = false
+        }
     }
 
     @ViewBuilder private var killSwitchBanners: some View {
@@ -108,7 +111,9 @@ struct StatusView: View {
             .id("connection-summary")
             if let ip = loc?.ip {
                 LabeledContent {
-                    Text(ip).monospacedDigit().textSelection(.enabled)
+                    if m.showPublicIP { Text(ip).monospacedDigit().textSelection(.enabled) }
+                    Button(m.showPublicIP ? "Hide" : "Show") { m.showPublicIP.toggle() }
+                        .accessibilityLabel(m.showPublicIP ? "Hide public IP address" : "Show public IP address")
                     Button(copiedIP == ip ? "Copied" : "Copy") {
                         let pasteboard = NSPasteboard.general
                         pasteboard.clearContents()
@@ -224,7 +229,7 @@ struct StatusView: View {
                             [$0.address, $0.iface, $0.country ?? (isLoopbackAddress($0.address) ? "this Mac" : $0.isPrivate && !isTunnelInterface($0.iface) ? "local network" : nil)].compactMap { $0 }.joined(separator: " · ")
                         })
             }
-        }
+        }.id(m.geo.location?.ip)
     }
 
     private func leakRow(_ title: String, tone: Tone, label: String, message: String, isLeak: Bool, details: [String]) -> some View {

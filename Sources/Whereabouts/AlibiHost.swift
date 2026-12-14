@@ -23,7 +23,7 @@ struct AlibiCover: Codable, Equatable {
 }
 
 func alibiCover(_ l: Location) -> AlibiCover? {
-    guard let zone = l.timeZone, TimeZone(identifier: zone) != nil, let code = l.countryCode,
+    guard l.metadataIssue == nil, l.hasCoordinates, let zone = l.timeZone, let code = l.countryCode,
           let language = Locale.Language(identifier: "und-\(code)").maximalIdentifier.split(separator: "-").first else { return nil }
     return AlibiCover(timezone: zone, locale: "\(language)-\(code)", lat: l.lat, lon: l.lon)
 }
@@ -94,7 +94,12 @@ enum AlibiHost {
     static let oldWishURL = Store.dir.appendingPathComponent("alibi-cover.json")
     /// The pid tells the host whether the app that wrote the file is still running. The exit, once
     /// known; the zone the app holds the Mac on for Alibi, if it holds one.
-    private struct Exit: Codable, Equatable { var pid: Int32; var cover: AlibiCover?; var system: String? }
+    private struct Exit: Codable, Equatable {
+        var pid: Int32
+        var cover: AlibiCover?
+        var system: String?
+        var checked: Int64?
+    }
     @MainActor private static var current = Exit(pid: getpid())
     @MainActor private static var written: Exit?
     @MainActor private static var sharing = true
@@ -137,15 +142,16 @@ enum AlibiHost {
         write()
     }
 
-    /// Hands a new exit to the host, if it moved.
-    @MainActor static func publish(_ location: Location) {
-        guard let cover = alibiCover(location) else { return }
-        current.cover = cover
+    @MainActor static func publish(_ location: Location?) {
+        guard sharing, !Demo.enabled else { return }
+        current.cover = location.flatMap(alibiCover)
+        current.checked = Int64(Date().timeIntervalSince1970 * 1000)
         write()
     }
 
     /// Tells the host the zone the app holds the Mac on for Alibi's cover, or that it holds none.
     @MainActor static func publishSystem(_ zone: String?) {
+        guard sharing, !Demo.enabled else { return }
         current.system = zone
         write()
     }
@@ -181,12 +187,28 @@ enum AlibiHost {
         return encoded(Hello(accepts: takesCovers ? ["cover"] : []))
     }
 
-    /// Whether the app follows Alibi's location now, as its settings say: Match time zone and Follow
-    /// Alibi's location both on. Only then does Alibi's cover move the Mac.
+    /// Only accept a browser's cover when at least one setting follows it.
     static func followsAlibi() -> Bool {
         guard let data = try? Data(contentsOf: Store.settingsURL),
               let settings = try? JSONDecoder().decode(AppSettings.self, from: data) else { return false }
-        return !settings.privacyMode && settings.matchTimeZone && settings.followAlibi
+        return !settings.privacyMode && settings.matchingSystemSettings && settings.followAlibi
+    }
+
+    static func lookupMessage(_ cover: AlibiCover?, checked: Int64) -> Data {
+        struct Lookup: Encodable {
+            let checked: Int64
+            let lastSuccess: Int64
+            let failed: Bool
+        }
+        struct Message: Encodable {
+            let timezone: String?
+            let locale: String?
+            let lat: Double?
+            let lon: Double?
+            let lookupStatus: Lookup
+        }
+        return encoded(Message(timezone: cover?.timezone, locale: cover?.locale, lat: cover?.lat, lon: cover?.lon,
+                               lookupStatus: Lookup(checked: checked, lastSuccess: cover == nil ? 0 : checked, failed: cover == nil)))
     }
 
     /// The zone the app holds the Mac on, as `{"system": "…"}`, or `{"system": null}` for none.
@@ -261,8 +283,6 @@ enum AlibiHost {
                 }
             }
         }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
         var sent: Data?
         var sentSystem: String??
         var appQuit: DispatchSourceProcess?
@@ -279,9 +299,9 @@ enum AlibiHost {
                 appQuit?.setEventHandler { leave() }
                 appQuit?.resume()
             }
-            if let cover = exit.cover.flatMap({ try? encoder.encode($0) }), cover != sent {
-                say(cover)
-                sent = cover
+            if let checked = exit.checked {
+                let message = lookupMessage(exit.cover, checked: checked)
+                if message != sent { say(message); sent = message }
             }
             if sentSystem != .some(exit.system) {
                 say(systemMessage(exit.system))

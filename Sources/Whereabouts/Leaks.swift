@@ -276,7 +276,8 @@ extension Monitor {
 
     private func diagnosticLocation(_ ip: String) async -> Location? {
         if settings.customLookupURL.isEmpty { return await geolocate(ip) }
-        return try? await customLocation(settings.customLookupURL, ip: ip)
+        let location = try? await customLocation(settings.customLookupURL, ip: ip)
+        return location?.metadataIssue == nil ? location : nil
     }
 
     private func checkIpv6(_ baseline: Location?) async -> ExitCheck {

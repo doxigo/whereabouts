@@ -55,8 +55,10 @@ struct PreflightReport {
         } else {
             results.append(.init("ASN", .waiting, "Unknown network number"))
         }
-        if let exitZone = location?.timeZone, TimeZone(identifier: exitZone) != nil {
-            let matches = zone == exitZone
+        if let issue = location?.metadataIssue {
+            results.append(.init("Location data", .waiting, issue))
+        } else if let exitZone = location?.timeZone {
+            let matches = sameTimeZone(zone, exitZone)
             results.append(.init("Time zone", matches ? .passed : .failed,
                                  matches ? zoneName(zone) : "Mac uses \(zoneName(zone)), exit uses \(zoneName(exitZone))."))
         } else {
@@ -74,7 +76,7 @@ struct PreflightReport {
         }
         results.append(diagnostic("IPv6", settings.ipv6Check, [.none, .ok].contains(leak.ipv6.state), leak.ipv6.label))
         results.append(diagnostic("UDP", settings.udpCheck, leak.udp.state == .ok, leak.udp.label))
-        if settings.matchTimeZone, let home = settings.homeTimeZone, home != zone,
+        if settings.matchTimeZone, let home = settings.homeTimeZone, !sameTimeZone(home, zone),
            !Set(settings.homeTimeApps).isDisjoint(with: settings.sensitiveAppIDs) {
             results.append(.init("Home time", .failed, "A selected app is set to use a different time zone."))
         }
@@ -117,10 +119,19 @@ extension Monitor {
 
     func launchProtectedApp(_ bundleID: String) async -> PreflightResult { await preflight(launch: bundleID) }
 
-    private func preflight(launch id: String?) async -> PreflightResult {
+    func launchTemporaryFirefox(_ options: FirefoxOptions, protected: Bool) async -> PreflightResult {
+        await preflight(launch: options.edition.rawValue, firefox: options, protected: protected)
+    }
+
+    private func preflight(launch id: String?, firefox: FirefoxOptions? = nil, protected: Bool = true) async -> PreflightResult {
         guard !Demo.enabled, !sensitiveApps.preflighting else { return .refused("A check is already in progress.") }
         if let id {
-            guard !testing, sensitiveApps.canLaunch(id) else { return .refused("Enable app blocking and continuous preflight first.") }
+            guard !testing, !sensitiveApps.busy else { return .refused("App launch is unavailable.") }
+            if protected {
+                guard sensitiveApps.canLaunch(id) else { return .refused("Enable app blocking and continuous preflight first.") }
+            } else if firefox == nil || (sensitiveApps.enabled && sensitiveApps.apps.contains(id)) {
+                return .refused("Use protected launch for this app.")
+            }
             guard NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else {
                 return .refused("Quit the app first to include all its connections.")
             }
@@ -137,32 +148,60 @@ extension Monitor {
                 && preflightDeadline != nil
         }
         let fresh = await freshDiagnostics()
+        if !testing, settings.matchingSystemSettings { await syncTimeZone() }
         if !testing { refreshSystemTimeZone() }
         if let signal = preflightReport.failed { return .refused("\(signal.id) · \(signal.detail)") }
         guard fresh, current() else { return .refused("Results expired or the connection changed. Check again.") }
         guard let id else { return PreflightResult(passed: true, message: "All required checks passed.") }
 
-        guard await sensitiveApps.requestConfirmation(for: id) else {
-            return .refused("The filter did not confirm access for this app. Check its status and retry.")
+        let exit = geo.verifiedLocation
+        if protected {
+            guard await sensitiveApps.requestConfirmation(for: id) else {
+                return .refused("The filter did not confirm access for this app. Check its status and retry.")
+            }
+        }
+        func ready() -> Bool {
+            current() && preflightReport.passed && exit != nil && exit == geo.verifiedLocation
+                && !sensitiveApps.busy && (!protected || sensitiveApps.confirmed(id))
         }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id),
               Bundle(url: url)?.bundleIdentifier == id else { return .refused("The selected application could not be found.") }
         let config = NSWorkspace.OpenConfiguration()
         let home = settings.matchTimeZone && settings.homeTimeApps.contains(id) ? settings.homeTimeZone : nil
-        if let home { config.environment = ["TZ": home] }
-        guard !homeTimeReopening.contains(id), NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty, current(),
-              preflightReport.passed, sensitiveApps.confirmed(id) else {
+        if let home {
+            guard sameTimeZone(home, systemTimeZone) else { return .refused("This app is set to use a different home time zone.") }
+            config.environment = ["TZ": home]
+        }
+        guard !homeTimeReopening.contains(id), NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty, ready() else {
             return .refused("The app or protection status changed. Check again.")
         }
-        if home != nil { homeTimeReopening.insert(id) }
-        defer { if home != nil { homeTimeReopening.remove(id) } }
+        homeTimeReopening.insert(id)
+        defer { homeTimeReopening.remove(id) }
+        var profile: FirefoxProfile?
+        defer { if let profile { discardFirefoxProfile(profile) } }
         do {
+            if let firefox {
+                let temporary = try FirefoxProfile(options: firefox, exit: exit)
+                profile = temporary
+                config.arguments = temporary.arguments
+                config.createsNewApplicationInstance = true
+                config.allowsRunningApplicationSubstitution = false
+            }
+            guard ready() else { return .refused("The connection changed. Check again.") }
             let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
             if home != nil, app.bundleIdentifier == id { homeTimeOpened[id] = app.processIdentifier }
-            guard app.bundleIdentifier == id, current(), sensitiveApps.confirmed(id) else {
-                return .refused("Protection changed during launch. Check the filter status.")
+            guard app.bundleIdentifier == id, !app.isTerminated else { return .refused("The application did not start.") }
+            if let temporary = profile {
+                firefoxSessions[app.processIdentifier] = FirefoxSession(profile: temporary,
+                    sharedExit: firefox?.offerLocation == true ? exit : nil)
+                profile = nil
             }
-            return PreflightResult(passed: true, message: "Opened \(app.localizedName ?? id) after verification.")
+            guard ready() else {
+                if firefox != nil { app.terminate() }
+                return .refused("Protection changed during launch. Check the app and connection.")
+            }
+            let detail = protected ? "with app protection" : "after a one-time check"
+            return PreflightResult(passed: true, message: "Opened \(app.localizedName ?? id) \(detail).")
         } catch { return .refused("Unable to open the app. \(error.localizedDescription)") }
     }
 }

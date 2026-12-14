@@ -191,11 +191,13 @@ import Foundation
     monitor.lookup = nil
     monitor.leakProbe = nil
     monitor.reachability = { await anyReachable() }
+    monitor.startNetworkWatch()
     let start = Date()
     let geo = await monitor.checkGeo()
     let lookupSeconds = Date().timeIntervalSince(start)
     monitor.geo.vpnName = await activeVpnName()
     await monitor.checkLeaks()
+    monitor.pathMonitor?.cancel()
     var usage = rusage(), children = rusage()
     getrusage(RUSAGE_SELF, &usage)
     getrusage(RUSAGE_CHILDREN, &children)

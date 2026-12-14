@@ -27,6 +27,7 @@ struct RecentActivity: View {
     @Environment(Monitor.self) private var m
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showAll = false
+    @State private var showIPs = false
     @State private var confirmingClear = false
     @State private var expandedEvents: Set<Double> = []
 
@@ -67,10 +68,10 @@ struct RecentActivity: View {
                             }.font(.caption).foregroundStyle(Color.primary.opacity(0.75))
                         }
                     } label: {
-                        ActivityRow(group: group, timeZone: calendar.timeZone)
+                        ActivityRow(group: group, timeZone: calendar.timeZone, showIPs: showIPs)
                     }
                 } else {
-                    ActivityRow(group: group, timeZone: calendar.timeZone).padding(.trailing, chevronInset)
+                    ActivityRow(group: group, timeZone: calendar.timeZone, showIPs: showIPs).padding(.trailing, chevronInset)
                 }
                 if index + 1 == previewCount && groups.count > previewCount {
                     Button {
@@ -90,6 +91,7 @@ struct RecentActivity: View {
                 Text("Recent activity")
                 Spacer()
                 if !m.history.isEmpty {
+                    Button(showIPs ? "Hide IPs" : "Show IPs") { showIPs.toggle() }.buttonStyle(.link)
                     Button("Clear...") { confirmingClear = true }.buttonStyle(.link)
                 }
             }
@@ -104,6 +106,8 @@ struct RecentActivity: View {
         } message: {
             Text("This permanently deletes saved location history. The protection timeline is stored separately.")
         }
+        .onChange(of: m.geo.location) { showIPs = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in showIPs = false }
         .onChange(of: m.history.first?.id) {
             // Keep one current event per open group as history grows and old events expire.
             expandedEvents = Set(groups.filter { $0.isExpanded(in: expandedEvents) }.map { $0.latest.id })
@@ -114,6 +118,7 @@ struct RecentActivity: View {
 private struct ActivityRow: View {
     let group: ActivityGroup
     let timeZone: TimeZone
+    let showIPs: Bool
 
     var body: some View {
         let entry = group.latest
@@ -148,6 +153,6 @@ private struct ActivityRow: View {
 
     @ViewBuilder private func connection(_ entry: HistoryEntry) -> some View {
         if let isp = entry.isp { Text(isp).fixedSize(horizontal: false, vertical: true) }
-        if let ip = entry.ip { Text(ip).monospaced().fixedSize().accessibilityLabel("IP address \(ip)") }
+        if showIPs, let ip = entry.ip { Text(ip).monospaced().fixedSize().accessibilityLabel("IP address \(ip)") }
     }
 }

@@ -11,9 +11,10 @@ struct Verdict {
 }
 
 func evaluateLocation(_ location: Location, _ settings: AppSettings) -> Verdict {
-    guard let code = location.countryCode else {
-        return Verdict(kind: .unknown, message: "Could not determine your country.")
+    if let issue = location.metadataIssue {
+        return Verdict(kind: .unknown, message: issue)
     }
+    guard let code = location.countryCode else { return Verdict(kind: .unknown, message: "Unknown country.") }
     let listed = settings.countries.contains(code)
     let place = location.place
     let blocklist = settings.ruleMode == .blocklist

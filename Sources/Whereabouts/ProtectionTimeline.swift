@@ -113,6 +113,7 @@ private struct ProtectionTimelineView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var category = ""
+    @State private var showIPs = false
 
     private var calendar: Calendar {
         var calendar = Calendar.current
@@ -139,6 +140,7 @@ private struct ProtectionTimelineView: View {
                         Text("Connection checks and protection activity").font(.callout).foregroundStyle(Color.primary.opacity(0.75))
                     }
                     Spacer()
+                    Button(showIPs ? "Hide IPs" : "Show IPs") { showIPs.toggle() }
                     Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
                 }
                 HStack(spacing: 12) {
@@ -169,7 +171,7 @@ private struct ProtectionTimelineView: View {
                     ForEach(days, id: \.date) { day in
                         Section {
                             ForEach(day.events) { event in
-                                ProtectionTimelineRow(event: event, timeZone: calendar.timeZone)
+                                ProtectionTimelineRow(event: event, timeZone: calendar.timeZone, showIPs: showIPs)
                                     .listRowInsets(EdgeInsets(top: 12, leading: 4, bottom: 12, trailing: 4))
                             }
                         } header: {
@@ -193,6 +195,8 @@ private struct ProtectionTimelineView: View {
             .font(.caption).foregroundStyle(Color.primary.opacity(0.75)).padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(width: 680, height: 540)
+        .onChange(of: m.geo.location) { showIPs = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in showIPs = false }
         .background(Color(nsColor: .windowBackgroundColor))
     }
 }
@@ -200,6 +204,7 @@ private struct ProtectionTimelineView: View {
 private struct ProtectionTimelineRow: View {
     let event: ProtectionEvent
     let timeZone: TimeZone
+    let showIPs: Bool
 
     var body: some View {
         let location = event.locationDetails
@@ -220,7 +225,8 @@ private struct ProtectionTimelineRow: View {
                         Text(location.source).font(.caption).foregroundStyle(Color.primary.opacity(0.75))
                     }
                 }
-                Text(location?.message ?? event.detail)
+                let detail = location?.message ?? event.detail
+                Text(showIPs ? detail : detail.replacing(/\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/, with: "hidden IP"))
                     .font(.callout).foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let location {
@@ -245,7 +251,7 @@ private struct ProtectionTimelineRow: View {
     }
 
     @ViewBuilder private func metadata(_ location: TimelineLocation) -> some View {
-        if let ip = location.ip { Text(ip).monospaced().fixedSize().accessibilityLabel("IP address \(ip)") }
+        if showIPs, let ip = location.ip { Text(ip).monospaced().fixedSize().accessibilityLabel("IP address \(ip)") }
         if let asn = location.asn { Text("AS" + String(asn)).monospaced().fixedSize() }
         if let isp = location.isp { Text(isp).fixedSize(horizontal: false, vertical: true) }
     }

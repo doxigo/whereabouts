@@ -296,6 +296,7 @@ import Foundation
     check(kinds(auto, vpn: false).isEmpty, "automatic zone is harmless off a VPN")
     var w = AppSettings()
     w.matchTimeZone = true
+    w.matchRegion = true
     check(kinds(auto, w, vpn: false) == [.automaticZone], "automatic zone blocks Match time zone")
     check(kinds(home, w).isEmpty, "working Match handles the zone and region")
     check(kinds(home, w, failing: true) == [.timeZone], "failing Match time zone warns; the region needs no helper")
@@ -378,8 +379,8 @@ import Foundation
     check(Countries.flag("XA") == "\u{1F1FD}\u{1F1E6}" && Countries.flag(nil) == "🏳️" && Countries.flag("1A") == "🏳️", "flags")
 
     // Alibi host
-    check(alibiCover(Location(countryCode: "SE", timeZone: "Etc/GMT-1", lat: 59.3, lon: 18.1))
-          == AlibiCover(timezone: "Etc/GMT-1", locale: "sv-SE", lat: 59.3, lon: 18.1), "Alibi cover takes the country's language")
+    check(alibiCover(Location(countryCode: "SE", timeZone: "Europe/Stockholm", lat: 59.3, lon: 18.1))
+          == AlibiCover(timezone: "Europe/Stockholm", locale: "sv-SE", lat: 59.3, lon: 18.1), "Alibi cover takes the country's language")
     check(alibiCover(Location(countryCode: "SE", timeZone: "Nowhere/Else")) == nil, "no cover without a real zone")
     check(nativeMessage(Data("{}".utf8)) == Data([2, 0, 0, 0]) + Data("{}".utf8), "native message length prefix")
     check(String(decoding: AlibiHost.helloMessage(takesCovers: true), as: UTF8.self) == #"{"accepts":["cover"],"hello":"whereabouts"}"#, "hello says it takes Alibi's cover")
@@ -454,6 +455,7 @@ import Foundation
     // The Mac on Alibi's place, the connection somewhere else: a site can compare the two.
     var following = AppSettings()
     following.matchTimeZone = true
+    following.matchRegion = true
     let onPlace = MacFacts(timeZone: "Etc/GMT-1", automaticZone: false, region: "SE")
     func warned(_ place: AlibiWish, at loc: Location = exitZoned) -> [ConsistencyKind] {
         consistencyWarnings(location: loc, onVpn: true, mac: onPlace, settings: following, matchFailing: false, alibiPlace: place).map(\.kind)
@@ -519,6 +521,8 @@ import Foundation
     check(newerRelease(["tag_name": "v2.0.0", "html_url": "https://example.com/r"], than: "1.0")?.dmg == nil, "release without a disk image")
 
     await dnsTests { ok, message in check(ok, message) }
+    await matchingTests { ok, message in check(ok, message) }
+    await firefoxTests { ok, message in check(ok, message) }
     await regressionTests { ok, message in check(ok, message) }
     await protectionFeatureTests { ok, message in check(ok, message) }
 

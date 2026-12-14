@@ -48,6 +48,7 @@ struct ProtectionDashboard: View {
                 }
             }
         }
+        TemporaryFirefoxControls()
         if addApps != nil || !monitor.selectedSensitiveApps.isEmpty {
             Section {
                 if filter.team != nil {

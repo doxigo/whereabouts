@@ -129,11 +129,12 @@ struct AppSettings: Codable, Equatable {
     /// Compare the address UDP leaves from (what WebRTC shows sites) with the IPv4 exit.
     var udpCheck = true
     var dnsCheck = true
-    /// Set the Mac's time zone and region to the connection's while a VPN is up.
     var matchTimeZone = false
-    /// Where the Mac goes back to; captured when matching is first turned on.
+    /// The time zone to use when the connection is direct.
     var homeTimeZone: String?
-    /// The region (country code) to go back to; captured the first time matching runs.
+    var matchRegion = false
+    var matchingSystemSettings: Bool { matchTimeZone || matchRegion }
+    /// The region (country code) to use when the connection is direct.
     var homeRegion: String?
     /// With matching on, a place Alibi has you in for all sites moves the Mac there instead of the connection's.
     var followAlibi = false
@@ -233,6 +234,7 @@ extension AppSettings {
         udpCheck = try c.get(.udpCheck, udpCheck)
         dnsCheck = try c.get(.dnsCheck, dnsCheck)
         matchTimeZone = try c.get(.matchTimeZone, matchTimeZone)
+        matchRegion = try c.get(.matchRegion, matchTimeZone)
         homeTimeZone = try c.get(.homeTimeZone, homeTimeZone)
         homeRegion = try c.get(.homeRegion, homeRegion)
         followAlibi = try c.get(.followAlibi, followAlibi)

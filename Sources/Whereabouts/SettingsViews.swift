@@ -204,6 +204,7 @@ struct TimeZoneSettings: View {
     var body: some View {
         Form {
             timeZone
+            if m.originals != SystemOriginals() || m.restoreError != nil { restore }
             home
             clock
             homeTimeApps
@@ -219,17 +220,21 @@ struct TimeZoneSettings: View {
 
     private var timeZone: some View {
         Section {
-            Toggle(isOn: Binding(get: { m.settings.matchTimeZone }, set: { v in Task { await m.setMatchTimeZone(v) } })) {
-                Text("Match time zone and region to my connection")
-                Text("Use the time zone and region of your public IP. A confirmed direct connection restores your home settings.")
+            Toggle(isOn: matching(.timeZone)) {
+                Text("Match time zone to my connection")
+                Text("Use the time zone of your public IP. Requires administrator permission.")
             }
-            // Fighting Location Services would flip the zone back and forth.
-            .disabled(automaticZone && !m.settings.matchTimeZone)
+            .disabled((automaticZone && !m.settings.matchTimeZone) || m.needsZoneRestore)
+            Toggle(isOn: matching(.region)) {
+                Text("Match region to my connection")
+                Text("Change date, number and currency formats while keeping your language.")
+            }
+            .disabled(m.needsRegionRestore)
             Toggle(isOn: m.binding(\.followAlibi)) {
                 Text("Follow Alibi's location")
-                Text(m.settings.matchTimeZone ? "Use the extension's location across the Mac, even when it differs from your public IP." : "Turn on time zone matching to use the browser extension's location.")
+                Text("Use Alibi's location for the settings enabled above, even when it differs from your public IP.")
             }
-            .disabled(!m.settings.matchTimeZone)
+            .disabled(!m.settings.matchingSystemSettings || m.settings.privacyMode)
             if automaticZone {
                 LabeledContent {
                     Button("Open Date & Time") {
@@ -241,19 +246,56 @@ struct TimeZoneSettings: View {
                 }
             }
             LabeledContent("Current Mac time zone", value: zoneName(m.systemTimeZone))
+            if let code = m.systemRegion { LabeledContent("Current Mac region", value: Countries.name(code) ?? code) }
             if let zone = m.alibiPlace?.zone {
                 LabeledContent("Alibi's location", value: zoneName(zone))
             }
             if let error = m.timeZoneError {
                 Label(error, systemImage: "exclamationmark.octagon.fill").foregroundStyle(Tone.error.textColor)
             }
+            if let error = m.regionError {
+                Label(error, systemImage: "exclamationmark.octagon.fill").foregroundStyle(Tone.error.textColor)
+            }
+            if let error = m.matchingVerificationError {
+                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.warning.textColor)
+            }
             DisclosureGroup("What changes on my Mac?") {
                 Text("Calendar, reminders, alarms and scheduled tasks use the Mac's local time. Calendar has its own Time Zone Override. The region changes date, number and currency formats. Open browser tabs may need a reload.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } header: {
-            Text("Connection time zone")
+            Text("Connection settings")
         }
+        .disabled(m.changingMatching || m.restoreError != nil || Demo.enabled)
+    }
+
+    private func matching(_ target: MatchingTarget) -> Binding<Bool> {
+        Binding(get: { target == .timeZone ? m.settings.matchTimeZone : m.settings.matchRegion },
+                set: { enabled in Task { await m.setMatching(target, enabled: enabled) } })
+    }
+
+    private var restore: some View {
+        Section {
+            if let error = m.restoreError {
+                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.error.textColor)
+                Button("Retry Loading Backup") { m.loadOriginals() }
+            }
+            if let zone = m.originals.zone { LabeledContent("Time zone", value: zoneName(zone)) }
+            if m.needsZoneRestore {
+                Button(m.originals.zone == nil ? "Retry Helper Removal" : "Retry Time Zone Restore") {
+                    Task { await m.setMatching(.timeZone, enabled: false, retry: true) }
+                }
+            }
+            if let code = m.originals.region { LabeledContent("Region", value: Countries.name(code) ?? code) }
+            if m.needsRegionRestore {
+                Button("Retry Region Restore") { Task { await m.setMatching(.region, enabled: false, retry: true) } }
+            }
+        } header: {
+            Text("Original settings")
+        } footer: {
+            Footer("Turning off matching restores the saved value. A confirmed direct connection uses your home settings below.")
+        }
+        .disabled(m.changingMatching || Demo.enabled)
     }
 
     private var home: some View {
@@ -265,7 +307,7 @@ struct TimeZoneSettings: View {
                 }
             }
             LabeledContent("Home region") {
-                let home = m.settings.homeRegion ?? RegionPref.current
+                let home = m.settings.homeRegion ?? m.systemRegion
                 CountryPicker(title: home.map { "\(Countries.flag($0)) \(Countries.name($0) ?? $0)" } ?? "Choose…") { code in
                     m.update { $0.homeRegion = code }
                 }
