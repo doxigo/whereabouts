@@ -55,6 +55,58 @@ func runAppleScript(_ source: String, timeout: Int = 2) async throws -> String {
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+private func fourCC(_ text: String) -> FourCharCode { text.utf8.reduce(0) { $0 << 8 | FourCharCode($1) } }
+
+/// The scripting dictionary's codes for a window's front tab and that tab's URL.
+struct TabCodes { let tab, url: String }
+
+/// `get URL of <front tab> of window 1`. Addressed by pid, so it never launches a browser that just quit.
+func activeTabEvent(pid: pid_t, codes: TabCodes) -> NSAppleEventDescriptor {
+    func object(_ want: String, _ form: String, _ key: NSAppleEventDescriptor, of container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let record = NSAppleEventDescriptor.record()
+        record.setDescriptor(NSAppleEventDescriptor(typeCode: fourCC(want)), forKeyword: fourCC("want"))
+        record.setDescriptor(NSAppleEventDescriptor(enumCode: fourCC(form)), forKeyword: fourCC("form"))
+        record.setDescriptor(key, forKeyword: fourCC("seld"))
+        record.setDescriptor(container, forKeyword: fourCC("from"))
+        return record.coerce(toDescriptorType: fourCC("obj ")) ?? record
+    }
+    func property(_ code: String, of container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        object("prop", "prop", NSAppleEventDescriptor(typeCode: fourCC(code)), of: container)
+    }
+    let window = object("cwin", "indx", NSAppleEventDescriptor(int32: 1), of: .null())
+    let event = NSAppleEventDescriptor(eventClass: fourCC("core"), eventID: fourCC("getd"),
+                                       targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+                                       returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+    event.setParam(property(codes.url, of: property(codes.tab, of: window)), forKeyword: fourCC("----"))
+    return event
+}
+
+/// Sends that event from a background queue. Launching osascript for each 5 s poll cost ~65 ms of CPU, and
+/// NSAppleScript only runs on the main thread, where a hung browser would hold up the app.
+func activeTabURL(pid: pid_t, codes: TabCodes, timeout: TimeInterval = 2) async throws -> String {
+    try await withCheckedThrowingContinuation { cont in
+        DispatchQueue.global().async {
+            cont.resume(with: Result {
+                let reply = try activeTabEvent(pid: pid, codes: codes).sendEvent(options: [.waitForReply, .neverInteract], timeout: timeout)
+                if let code = reply.paramDescriptor(forKeyword: fourCC("errn"))?.int32Value, code != 0 {
+                    throw NSError(domain: NSOSStatusErrorDomain, code: Int(code))
+                }
+                guard let url = reply.paramDescriptor(forKeyword: fourCC("----")) else {
+                    throw NSError(domain: NSOSStatusErrorDomain, code: Int(errAEDescNotFound))
+                }
+                return url.stringValue ?? "" // a blank tab answers "missing value"
+            })
+        }
+    }
+}
+
+/// Whether the browser answered but didn't follow the event, so its own dictionary is worth trying through
+/// osascript. Not when macOS refused the event, the browser hung, or it quit: a script would only repeat
+/// that, or launch the browser again.
+func needsScript(_ error: Error) -> Bool {
+    ![errAEEventNotPermitted, errAETimeout, procNotFound, connectionInvalid].contains((error as NSError).code)
+}
+
 extension Monitor {
     func observeTabHints() {
         tabHintObserver = DistributedNotificationCenter.default().addObserver(
@@ -161,9 +213,21 @@ extension Monitor {
             """
         }
 
+        let codes: TabCodes? = switch kind {
+        case .chromium: TabCodes(tab: "acTa", url: "URL ")
+        case .webkit: TabCodes(tab: "cTab", url: "pURL")
+        case .firefox: nil
+        }
+
         let url: String
         do {
-            url = try await runAppleScript(script)
+            // ponytail: a browser with no window open also answers with an error, so that case still launches osascript.
+            do {
+                guard let codes else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(errAEEventNotHandled)) }
+                url = try await activeTabURL(pid: app.processIdentifier, codes: codes)
+            } catch where needsScript(error) {
+                url = try await runAppleScript(script)
+            }
         } catch {
             if isAutomationDenied(error) {
                 return unreadable(SiteWatchStatus(state: .blocked, browser: name,

@@ -347,6 +347,24 @@ import Foundation
     try? gone.run()
     gone.waitUntilExit()
     check(processExists(getpid()) && processExists(1) && !processExists(gone.processIdentifier), "a quit app is known by its process, gone or not")
+
+    // The in-process tab read: URL of <front tab> of window 1.
+    func code(_ text: String) -> FourCharCode { text.utf8.reduce(0) { $0 << 8 | FourCharCode($1) } }
+    let chromium = TabCodes(tab: "acTa", url: "URL ")
+    let urlOf = activeTabEvent(pid: getpid(), codes: chromium).paramDescriptor(forKeyword: code("----"))
+    let tabOf = urlOf?.forKeyword(code("from")), windowOf = tabOf?.forKeyword(code("from"))
+    check(urlOf?.descriptorType == code("obj ") && urlOf?.forKeyword(code("seld"))?.typeCodeValue == code("URL ")
+          && tabOf?.forKeyword(code("seld"))?.typeCodeValue == code("acTa")
+          && windowOf?.forKeyword(code("want"))?.typeCodeValue == code("cwin") && windowOf?.forKeyword(code("seld"))?.int32Value == 1,
+          "the tab event asks for the front window's active tab URL")
+    func status(_ code: Int) -> NSError { NSError(domain: NSOSStatusErrorDomain, code: code) }
+    check(isAutomationDenied(status(-1743)) && ![-1743, -1712, -600, -609].contains { needsScript(status($0)) },
+          "a refused, hung or closed browser isn't asked again through osascript")
+    check([-1708, -1719, -1728].allSatisfy { needsScript(status($0)) }, "a browser that doesn't follow the event gets the script")
+    do {
+        _ = try await activeTabURL(pid: gone.processIdentifier, codes: chromium)
+        check(false, "a closed browser has no tab")
+    } catch { check(!needsScript(error), "a closed browser is left closed: \(error)") }
     var apps = AppSettings()
     apps.homeTimeApps = ["test.app", "", "test.app"]
     apps.normalize()
