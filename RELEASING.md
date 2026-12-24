@@ -58,7 +58,7 @@ Add the following **environment variables** and **environment secrets**. Keep th
 
 The macOS job creates a temporary keychain and runs `./build.sh standalone`. It checks the signed bundle using `./Scripts/check.sh --selftest` and `./Scripts/check.sh --update-selftest --require-signed`, then runs the CPU measurement tests. The signed update test exercises installation on disposable copies and rejects a damaged filter and an ad-hoc replacement.
 
-[Apple notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) runs first on the app and then on the signed disk image. Both tickets must staple and validate. Test per-app protection on a Mac with the signed filter approved using the [per-app verification steps](README.md#per-app-protection).
+[Apple notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow) runs first on the app and then on the signed disk image. Both tickets must staple and validate. Test per-app protection on a Mac with the signed filter approved using the [app protection test](TECHNICAL.md#app-protection).
 
 ## Verify the download
 
