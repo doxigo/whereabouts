@@ -8,6 +8,8 @@ let testedApp: Bundle = {
     exit(1)
 }()
 let testMode = CommandLine.arguments.dropFirst().first ?? "--selftest"
+/// Before the rest, because windows and pictures need the real main thread, and dispatchMain() below gives it away.
+let onMainThread = testMode == "--selftest" ? menuRowTests() + drawingTests() : []
 Task { @MainActor in
     switch testMode {
     case "--selftest": await selfTest()

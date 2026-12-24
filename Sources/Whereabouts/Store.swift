@@ -40,7 +40,7 @@ final class TimelineWriter: @unchecked Sendable {
             try save(events)
             message = nil
         } catch {
-            message = "Could not save the protection timeline. \(error.localizedDescription)"
+            message = "Could not save the event log. \(error.localizedDescription)"
         }
         DispatchQueue.main.async { self.onError?(message) }
     }
@@ -186,7 +186,7 @@ enum Store {
                 result.timeline = Array(try JSONDecoder().decode([ProtectionEvent].self, from: data).prefix(maxTimeline))
                 try db.save(result.timeline)
             }
-        } catch { result.warning = "Could not load or migrate the protection timeline. \(error.localizedDescription)" }
+        } catch { result.warning = "Could not read the event log. \(error.localizedDescription)" }
         return result
     }
 

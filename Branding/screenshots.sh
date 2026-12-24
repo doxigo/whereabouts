@@ -41,7 +41,7 @@ shot() { # shot <file> <window title> <demo args...>
 }
 shot status.png Whereabouts safe -theme light
 shot blocked-dark.png Whereabouts blocked -theme dark
-shot settings-location.png Location safe -theme light --settings Location
+shot settings-location.png Settings safe -theme light --settings "Your Rule"
 "$TMP/menubar" screenshots/menubar.png light
 "$TMP/menubar" screenshots/menubar-dark.png dark
 echo "Wrote Branding/screenshots/"

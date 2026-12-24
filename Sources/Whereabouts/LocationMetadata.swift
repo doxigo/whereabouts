@@ -5,6 +5,7 @@ struct ZoneDirectory {
     static let system = ZoneDirectory()
     private var countries = [String: String]()
     private var aliases = [String: String]()
+    private var spots = [String: Spot]()
 
     private init() {
         func rows(_ name: String) -> [Substring] {
@@ -13,7 +14,9 @@ struct ZoneDirectory {
         }
         for line in rows("zone.tab") where !line.hasPrefix("#") {
             let fields = line.split(separator: "\t")
-            if fields.count >= 3 { countries[String(fields[2])] = String(fields[0]) }
+            guard fields.count >= 3 else { continue }
+            countries[String(fields[2])] = String(fields[0])
+            spots[String(fields[2])] = Self.spot(fields[1])
         }
         for line in rows("tzdata.zi") where line.first == "L" {
             let fields = line.split(whereSeparator: \.isWhitespace)
@@ -21,6 +24,23 @@ struct ZoneDirectory {
             aliases[String(fields[2])] = String(fields[1])
         }
         if countries["Europe/Kyiv"] == "UA" { aliases["Europe/Kiev"] = "Europe/Kyiv" }
+    }
+
+    /// zone.tab's coordinates, as "+4339-07923" or with seconds, "+404251-0740023".
+    private static func spot(_ text: Substring) -> Spot? {
+        guard let split = text.dropFirst().firstIndex(where: { $0 == "+" || $0 == "-" }) else { return nil }
+        func angle(_ part: Substring, _ whole: Int) -> Double {
+            func number(_ from: Int, _ count: Int) -> Double { Double(part.dropFirst(from + 1).prefix(count)) ?? 0 }
+            let size = number(0, whole) + number(whole, 2) / 60 + number(whole + 2, 2) / 3600
+            return part.first == "-" ? -size : size
+        }
+        return Spot(lat: angle(text[..<split], 2), lon: angle(text[split...], 3))
+    }
+
+    /// The city a zone is named after, for the map.
+    func place(of zone: String) -> (country: String, spot: Spot)? {
+        let zone = canonical(zone)
+        return countries[zone].flatMap { country in spots[zone].map { (country, $0) } }
     }
 
     func canonical(_ zone: String) -> String {
@@ -40,6 +60,11 @@ extension Location {
     var hasCoordinates: Bool {
         guard let lat, let lon else { return false }
         return (-90...90).contains(lat) && (-180...180).contains(lon)
+    }
+
+    var spot: Spot? {
+        guard hasCoordinates, let lat, let lon else { return nil }
+        return Spot(lat: lat, lon: lon)
     }
 
     var metadataIssue: String? {

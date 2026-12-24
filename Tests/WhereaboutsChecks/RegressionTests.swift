@@ -44,6 +44,9 @@ import Foundation
     check(commands.count == beforeEnable, "disabled protection never blocks")
     monitor.update { $0.killSwitch = true }
     await monitor.reconcileProtection()
+    check(commands.count == beforeEnable && monitor.asking != nil, "a stop that would come at once is asked about first")
+    monitor.asking?.change()
+    await monitor.reconcileProtection()
     check(commands.count == beforeEnable + 1 && monitor.kill.active, "enabling protection enforces an existing violation")
 
     monitor.kill = KillSwitchStatus()
@@ -146,7 +149,7 @@ import Foundation
     check(statusMark(geo: .safe, site: .mismatch, blocked: false, leaking: false) == .refused, "site violations cannot show all-clear")
     check(statusMark(geo: .safe, site: .mismatch, blocked: true, leaking: true) == .blocked, "the firewall state outranks all other statuses")
     for transport in ["IPv6", "UDP"] { check(unansweredExitCheck(transport).state == .unknown, "failed \(transport) probes stay unknown") }
-    check(unansweredExitCheck("UDP").label == "No answer" && ExitCheck(state: .unknown, message: "").label == "Unknown" && missingIpv6Check(ipv4Answered: true, pathSupportsIPv6: false).label == "Not in use",
+    check(unansweredExitCheck("UDP").label == "No answer" && ExitCheck(state: .unknown, message: "").label == "Not confirmed" && missingIpv6Check(ipv4Answered: true, pathSupportsIPv6: false).label == "Not in use",
           "an unknown check shows its reason when it has one")
     for supported: Bool? in [true, nil, false] {
         let result = missingIpv6Check(ipv4Answered: true, pathSupportsIPv6: supported)

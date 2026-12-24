@@ -24,20 +24,20 @@ extension Monitor {
     }
 }
 
-struct PrivacySettings: View {
+/// What couldn't be read or saved, and what to do about it.
+struct RecoverySettings: View {
     @Environment(Monitor.self) private var m
-    @State private var confirmingClear = false
     @State private var confirmingReset = false
 
     var body: some View {
-        if let error = m.settingsError {
-            Section("Settings recovery") {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.error.textColor)
+        if m.settingsError != nil || m.settingsNeedRecovery {
+            Section {
+                if let error = m.settingsError { Problem(error) }
                 if m.settingsNeedRecovery {
-                    Text("To keep your rules, repair settings.json and reopen Whereabouts.")
+                    Text("To keep your rules, repair settings.json and open Whereabouts again. Or start over with new settings.").foregroundStyle(Color.quiet)
                     HStack {
                         Button("Show Settings Folder") { NSWorkspace.shared.open(Store.dir) }
-                        Button("Reset Settings...", role: .destructive) { confirmingReset = true }
+                        Button("Reset Settings…", role: .destructive) { confirmingReset = true }
                     }
                 }
             }
@@ -45,37 +45,43 @@ struct PrivacySettings: View {
                 Button("Cancel", role: .cancel) {}
                 Button("Reset Settings", role: .destructive) { m.resetUnreadableSettings() }
             } message: {
-                Text("This replaces your saved rules and preferences with defaults. The Mac-wide kill switch will be off and local status sharing will be on.")
+                Text("Your rules and choices are gone after this. Stopping the internet will be off, and sharing with Git IP Guard on.")
             }
         }
+    }
+}
+
+struct PrivacySettings: View {
+    @Environment(Monitor.self) private var m
+    @State private var confirmingClear = false
+
+    var body: some View {
         Section {
             Toggle(isOn: m.binding(\.privacyMode)) {
-                Text("Privacy mode")
-                Text("Pause saving activity, recording the timeline and sharing with Git IP Guard and Alibi. Connection checks continue.")
+                Setting("Privacy mode", "Checks go on, but places and events aren’t saved or shared with other tools.")
             }
-            Picker("Keep saved activity and timeline", selection: m.binding(\.retentionDays)) {
-                Text("Until the entry limit").tag(0)
+            Picker("Keep recent places and events", selection: m.binding(\.retentionDays)) {
+                Text("Until the list is full").tag(0)
                 Text("1 day").tag(1)
                 ForEach(Array(Set([7, 30, 90, m.settings.retentionDays]).filter { $0 > 1 }).sorted(), id: \.self) { days in
                     Text("\(days) days").tag(days)
                 }
             }
-            Button("Clear All Activity...", role: .destructive) { confirmingClear = true }
+            Button("Clear Places and Events…", role: .destructive) { confirmingClear = true }
                 .disabled(m.history.isEmpty && m.timeline.isEmpty && m.timelineError == nil && m.storageError == nil)
         } header: {
-            Text("Privacy and storage")
+            Text("Privacy")
         } footer: {
-            Footer("This Mac keeps up to 200 activity entries and 500 timeline events. Privacy mode keeps existing records. Shortening retention deletes older records.")
+            Footer("Up to 200 places and 500 events stay on this Mac.\nA shorter time deletes what’s older right away.")
         }
-        .disabled(m.settingsNeedRecovery)
-        .alert("Clear all saved activity?", isPresented: $confirmingClear) {
+        .alert("Clear all places and events?", isPresented: $confirmingClear) {
             Button("Cancel", role: .cancel) {}
-            Button("Clear All Activity", role: .destructive) {
+            Button("Clear Places and Events", role: .destructive) {
                 m.clearHistory()
                 m.clearTimeline()
             }
         } message: {
-            Text("This permanently removes the location history and protection timeline from this Mac. Your rules stay in place.")
+            Text("This permanently deletes them from this Mac. Your rules stay.")
         }
     }
 }

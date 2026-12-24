@@ -53,6 +53,8 @@ import Foundation
     await preflightTests { check($0, $1) }
     await monitoringTests { check($0, $1) }
     await ruleSimulatorTests { check($0, $1) }
+    await mainWindowTests { check($0, $1) }
+    await notificationTests { check($0, $1) }
 
     // Settings normalization
     var n = AppSettings()
@@ -312,17 +314,13 @@ import Foundation
     w = AppSettings()
     w.warnTimeZone = false; w.warnAutomaticZone = false; w.warnRegion = false
     check(kinds(homeAuto, w).isEmpty, "each warning can be turned off")
-    check(consistencyWarnings(location: exitZoned, onVpn: true, mac: home, settings: AppSettings(), matchFailing: false)[0].detail
-        .contains("GMT+0330, your connection is in Etc/GMT-1"), "zone warning names both zones")
     // Notify once per appearance; a failed lookup forgets nothing.
     var announced = Set<ConsistencyKind>()
     let both = consistencyWarnings(location: exitZoned, onVpn: true, mac: home, settings: AppSettings(), matchFailing: false)
-    check(newWarnings(both, announced: &announced, connectionKnown: true).count == 2, "first appearance notifies")
-    check(newWarnings(both, announced: &announced, connectionKnown: true).isEmpty, "repeat check stays quiet")
-    check(newWarnings([], announced: &announced, connectionKnown: false).isEmpty && announced.count == 2, "blip keeps state")
-    check(newWarnings(both, announced: &announced, connectionKnown: true).isEmpty, "no re-notify after a blip")
-    _ = newWarnings([], announced: &announced, connectionKnown: true)
-    check(announced.isEmpty && newWarnings(both, announced: &announced, connectionKnown: true).count == 2, "cleared then back notifies again")
+    check(newWarnings(both, announced: &announced).count == 2, "first appearance notifies")
+    check(newWarnings(both, announced: &announced).isEmpty, "repeat check stays quiet")
+    _ = newWarnings([], announced: &announced)
+    check(announced.isEmpty && newWarnings(both, announced: &announced).count == 2, "cleared then back notifies again")
     if let legacy = try? JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8)) {
         check(legacy.warnTimeZone && legacy.warnAutomaticZone && legacy.warnRegion, "warnings default on")
         check(legacy.shareStatus, "status file defaults on")

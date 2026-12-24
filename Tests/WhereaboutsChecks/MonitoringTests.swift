@@ -6,6 +6,25 @@ import Foundation
     let services = "* (Connected) ID VPN \"Work VPN\"\n* (Disconnected) ID VPN \"Old\""
     check(uniqueVPNService(in: services) == "Work VPN", "only a connected VPN service can select a profile")
     check(uniqueVPNService(in: services + "\n* (Connected) ID VPN \"Other\"") == nil, "multiple VPN services cannot select arbitrarily")
+    check(vpnName(ofProgram: "/Applications/Mullvad VPN.app/Contents/Resources/mullvad-daemon") == "Mullvad VPN"
+          && vpnName(ofProgram: "/opt/homebrew/bin/tailscaled") == "Tailscale" && vpnName(ofProgram: "/usr/local/bin/helper") == nil,
+          "a VPN is named after the app its tunnel's program is in")
+    check(!["wg0", "Tunnelblick", "TunnelBear"].contains(where: isTunnelInterface) && ["utun4", "ipsec0", "ppp0"].allSatisfy(isTunnelInterface), "a VPN's name is no interface")
+    check(vpnName(ofProgram: "/Library/SystemExtensions/ID/ch.protonvpn.mac.WireGuard-Extension.systemextension/Contents/MacOS/ch.protonvpn.mac.WireGuard-Extension") == "Proton VPN", "a brand goes before its protocol")
+    // The kernel's list: a header, then for each control socket what it is and who holds it.
+    func record(_ size: Int, _ kind: UInt32, _ values: [Int: UInt32], name: String = "") -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: size)
+        for (at, value) in values.merging([0: UInt32(size), 4: kind], uniquingKeysWith: { $1 }) {
+            withUnsafeBytes(of: value) { bytes.replaceSubrange(at..<(at + 4), with: $0) }
+        }
+        bytes.replaceSubrange(32..<(32 + name.utf8.count), with: name.utf8)
+        return bytes
+    }
+    func socket(_ unit: UInt32, _ name: String, _ pid: UInt32) -> [UInt8] { record(128, 0x80, [16: unit], name: name) + record(104, 1, [68: pid]) + record(32, 2, [:]) }
+    let list = record(32, 3, [:]) + socket(8, "com.apple.netsrc", 11) + socket(5, "com.apple.net.utun_control", 22) + socket(8, "com.apple.net.utun_control", 33) + record(32, 0, [:])
+    check(tunnelOwner("utun7", in: list) == 33 && tunnelOwner("utun4", in: list) == 22, "each tunnel has its own owner")
+    check(tunnelOwner("utun5", in: list) == nil && tunnelOwner("en0", in: list) == nil && tunnelOwner("utun7", in: Array(list.dropLast(100))) == nil
+          && tunnelOwner("utun7", in: [UInt8](repeating: 0, count: 64)) == nil && tunnelOwner("utun7", in: []) == nil, "an unknown tunnel or an odd list names nobody")
     let profile = ConnectionProfile(name: "Travel", locations: [SiteLocation(countryCode: "XB", country: "Exit")],
                                     asns: [64500], vpnService: "Work VPN", trustedIPv4: exit.ip)
     check(matchingProfile([profile], ip: exit.ip, vpn: "work vpn") == profile, "both connection conditions match")

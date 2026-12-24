@@ -10,6 +10,8 @@ extension Monitor {
         if settings.strictProtection && geo.kind != .safe { await reconcileProtection() }
         if let verificationTask, !verificationTask.isCancelled { await verificationTask.value }
         guard pathAtStart == pathChanges, !Task.isCancelled else { return geo }
+        // Until the VPN is up, a check would only find the bare connection and block the VPN again.
+        if vpn.starting && kill.held { return geo }
         if geoInFlight {
             return await withCheckedContinuation { geoWaiters.append($0) }
         }
@@ -37,9 +39,8 @@ extension Monitor {
         }
         let automatic = settings.automaticProfiles && settings.connectionProfilesEnabled
         let needsVPN = automatic && settings.connectionProfiles.contains { $0.vpnService != nil }
-        let service: String?
-        if needsVPN && !testing { service = await connectedVPNService() }
-        else { service = testing ? geo.vpnName : nil }
+        let services = needsVPN && !testing ? await vpnServices() : nil
+        let service = testing ? geo.vpnName : services.flatMap(uniqueVPNService)
         guard pathChanges == pathAtStart, !Task.isCancelled else { return geo }
         let sample: (Location, Provider)?
         if let lookup { sample = await lookup() }
@@ -62,22 +63,19 @@ extension Monitor {
                 await holdForInconclusiveCheck()
                 guard pathChanges == pathAtStart, !Task.isCancelled else { return geo }
             }
-            // Naming the VPN takes a process or two, and the answer only changes with the interfaces.
-            let interfaces = testing ? [] : ipv4InterfaceNames()
-            if needsVPN && service != nil {
-                vpnLookup = (interfaces, service)
-            } else if !testing && (needsVPN || vpnLookup?.interfaces != interfaces) {
-                let name = await activeVpnName(checkServices: !needsVPN)
-                guard pathChanges == pathAtStart, !Task.isCancelled else { return geo }
-                vpnLookup = (interfaces, name)
-            }
-            let vpnName = vpnLookup?.name
+            // Naming the VPN takes a process, and the answer only changes with the way out. Without a name yet, look again.
+            // That goes on during the second lookup, so a stop hardly ever waits for it.
+            let way = testing ? nil : outgoingInterface(), known = vpnLookup
+            let look = !testing && (needsVPN || known == nil || known?.interface != way || known?.name == way)
+            async let named = look ? activeVpnName(in: services) : testing && needsVPN ? service ?? known?.name : known?.name
             // A single bad provider response must not be able to cut the network.
             var confirmed: Bool?
             if verdict.kind == .violation, let reason = verdict.reason, settings.confirmViolations {
                 confirmed = await confirm(location, source, reason, rules)
             }
+            let vpnName = await named
             guard pathChanges == pathAtStart, !Task.isCancelled else { return geo }
+            vpnLookup = (way, vpnName)
             let identity = [location.ip, location.cityPlace, location.asn.map { "AS\($0)" }, location.isp].compactMap { $0 }.joined(separator: " | ")
             let provider = source.rawValue
             recordProtection("Location check", "\(provider) metadata: \(identity). \(verdict.message)",
@@ -89,7 +87,7 @@ extension Monitor {
             }
             status = GeoStatus(kind: verdict.kind, location: location.metadataIssue == nil ? location : nil, checkedAt: Date(),
                                message: confirmed == false ? verdict.message + (source == .custom ? " Waiting for another matching check." : " The second provider did not confirm this result.") : verdict.message,
-                               confirmed: confirmed, vpnName: vpnName)
+                               confirmed: confirmed, vpnName: vpnName, vpnService: needsVPN ? service : vpnName)
         } else if kill.active {
             guard pathChanges == pathAtStart, !Task.isCancelled else { return geo }
             // Our own block stops every lookup, so this failure says nothing new: keep
@@ -97,7 +95,7 @@ extension Monitor {
             recordProtection("Location check", "Location services did not answer while the firewall was active.")
             if kill.verifying { verificationGeneration = nil }
             if geo.location == nil {
-                geo = GeoStatus(kind: .unknown, message: kill.held ? "Can't check your location yet after sleep. The network stays blocked until a check finds it allowed."
+                geo = GeoStatus(kind: .unknown, message: kill.held ? "Can't check your location yet. The network stays blocked until a check finds it allowed."
                                 : "Can't check your location while the network is blocked.")
             }
             return geo
@@ -124,6 +122,7 @@ extension Monitor {
         let baselineChanged = geo.location != status.location
         if baselineChanged { leakCheckedAt = nil; leak = LeakStatus() }
         geo = status
+        geoBefore = nil
         let permitted = permitsSensitiveApps(status.kind, location: status.location, settings: effectiveSettings)
         sensitiveApps.approval(permitted ? lookupStarted : nil, interval: settings.intervalMs)
         if !testing, !settings.privacyMode, sample != nil { AlibiHost.publish(status.verifiedLocation) }
@@ -157,11 +156,30 @@ extension Monitor {
 
         // Only a real "safe" is clear — offline is exactly what an engaged block looks like.
         reportTriggerState("geo", status.kind == .violation ? .violating : status.kind == .safe ? .clear : .unknown)
-        fireGeoAlerts(status, becameViolation: becameViolation, recovered: recovered, ispChangedTo: ispChangedTo)
         prevKind = status.kind
         prevCode = code
         if let isp { prevIsp = isp; prevAsn = asn }
-        await reconcileProtection()
+        if becameViolation { countFrontTabAsTold(status.location) }
+        if becameViolation || recovered { toldUnsure = false }
+        let stopped = kill.active
+        await reconcileProtection { [self] in
+            if becameViolation {
+                guard prevKind == .violation, !toldUnsure else { return }
+                let words = slipWords(status)
+                notify(words.title, words.body, sound: true, topic: "geo")
+            } else if recovered {
+                // Checking again already: the next check that finds you back says so.
+                guard geo.kind == .safe else { prevKind = .violation; return }
+                let words = backWords(wasStopped: stopped)
+                notify(words.title, words.body, topic: "geo")
+            } else if let ispChangedTo {
+                let cause = status.kind == .safe && status.vpnName == nil ? vpn.name.map { "\($0) turned off. " } : nil
+                notify("Your provider changed", (cause ?? "") + "You’re now connected through \(ispChangedTo)."
+                       + (cause == nil ? " That’s normal if you switched Wi-Fi or VPN." : ""))
+            }
+        }
+        guard pathChanges == pathAtStart else { return geo }
+        await rememberVPN(status)
         guard pathChanges == pathAtStart else { return geo }
         if !testing, baselineChanged, !sensitiveApps.preflighting, !isCheckingAll, leakSchedule != nil, !kill.active { startLeakSchedule() }
         if !testing {
@@ -171,13 +189,72 @@ extension Monitor {
         return status
     }
 
-    private func fireGeoAlerts(_ status: GeoStatus, becameViolation: Bool, recovered: Bool, ispChangedTo: String?) {
-        if becameViolation {
-            notify("Location not allowed", status.message, sound: true, topic: "geo")
-        } else if recovered {
-            notify("Location allowed again", status.message, topic: "geo")
-        } else if let isp = ispChangedTo {
-            notify("Provider changed", "You're now connected through \(isp).")
+    /// Stops or frees the internet as the last check asks. `tell` runs once, right after, so a message can say how that
+    /// went. It never holds up the stop, and doesn't wait for one that hangs.
+    func reconcileProtection(thenTell tell: @escaping () -> Void) async {
+        var told = false
+        func once() { if !told { told = true; tell() } }
+        let late = Task {
+            try? await Task.sleep(for: .milliseconds(testing ? 50 : 3000))
+            if !Task.isCancelled { once() }
         }
+        await reconcileProtection()
+        late.cancel()
+        once()
+    }
+
+    /// Whether this asks for a stop that isn't there, or can't be confirmed.
+    func stopIsUnsure(_ geo: GeoStatus) -> Bool {
+        if case .block = ProtectionState.action(settings: settings, geo: geo, site: site, kill: kill, paused: false) { return true }
+        return kill.degraded
+    }
+
+    /// A stop lets nothing out, your VPN included, so it never ends by itself.
+    static let stopped = "Your internet is stopped. Open Whereabouts to get back online."
+    static let unsureStop = "Your internet may not be stopped. Turn off Wi-Fi to be safe."
+
+    /// What's wrong with a place. Not `sure`: a second lookup hasn't agreed, or something changed since.
+    func slipTitle(_ loc: Location?, sure: Bool) -> String {
+        let there = loc?.countryCode.map(Countries.phrase) ?? loc?.place ?? "an unknown country"
+        return switch loc.flatMap({ evaluateLocation($0, effectiveSettings).reason }) {
+        case .isp: "Your provider \(sure ? "isn’t" : "may not be") one you expect"
+        case .profile: "Your connection \(sure ? "doesn’t" : "may not") match “\(effectiveSettings.activeProfile?.name ?? "your profile")”"
+        default: "You \(sure ? "appear" : "may appear") to be in \(there)"
+        }
+    }
+
+    /// What a notification says about `slip`, going by what became of the internet since. `answer()` has the window's words.
+    func slipWords(_ slip: GeoStatus) -> (title: String, body: String) {
+        let rules = effectiveSettings, loc = slip.location
+        let there = loc?.countryCode.map(Countries.phrase) ?? loc?.place ?? "an unknown country"
+        // The network can change again before this is sent, and then nobody knows yet.
+        let current = geo.location == loc, agreed = slip.confirmed != false, sure = current && agreed
+
+        let title = slipTitle(loc, sure: sure)
+        let cause: String? = switch loc.flatMap({ evaluateLocation($0, rules).reason }) {
+        case .isp: "You’re connected through \(loc?.isp ?? "another one")."
+        case .profile: "You appear to be in \(there)."
+        default: nil
+        }
+
+        if stopIsUnsure(slip) { return (title, Self.unsureStop) }
+        if kill.active, !kill.held {
+            return (title, [cause, Self.stopped].compactMap { $0 }.joined(separator: " "))
+        }
+        guard current else { return (title, "Open Whereabouts to see where you appear now.") }
+        guard agreed else {
+            return (title, "One lookup says so, but a second one hasn’t agreed yet."
+                    + (kill.active ? " \(answer().detail)" : settings.killSwitch && !kill.suppressed ? " If it does, your internet is stopped." : ""))
+        }
+        if slip.vpnName == nil, let name = vpn.name { return (title, "\(name) turned off. You’re still online.") }
+        return (title, cause.map { "\($0) You’re still online." } ?? answer().detail)
+    }
+
+    /// The end of a slip. `wasStopped`: until this check.
+    func backWords(wasStopped: Bool) -> (title: String, body: String) {
+        let there = geo.location?.countryCode.map(Countries.phrase) ?? "a place you allow"
+        return ("You’re back where you should be",
+                kill.active ? "Your internet may still be stopped. If it is, press Go Online Anyway in Whereabouts."
+                    : "You appear to be in \(there)\(wasStopped ? ", and your internet works again" : "").")
     }
 }

@@ -22,9 +22,14 @@ fi
 # the 26.5 SDK in Command Line Tools still has the property wrapper. With Xcode
 # selected (CI), its own SDK has the plugin, so leave the choice to it.
 SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
-if [ "$(xcode-select -p)" = /Library/Developer/CommandLineTools ] && [ -d "$SDK" ]; then export SDKROOT="$SDK"; fi
+link=()
+if [ "$(xcode-select -p)" = /Library/Developer/CommandLineTools ] && [ -d "$SDK" ]; then
+  export SDKROOT="$SDK"
+  # These tools stamp the app as built with the oldest macOS it runs on, and macOS then draws it in its old look.
+  link=(-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker 26.5)
+fi
 
-swift build -c release --arch arm64
+swift build -c release --arch arm64 ${link[@]+"${link[@]}"}
 mkdir -p build
 stage=$(mktemp -d build/.whereabouts.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
@@ -38,7 +43,7 @@ tag=$(git tag --list 'v*' --sort=-v:refname 2>/dev/null | head -1)
 if [[ -n "$tag" && "${1:-}" != standalone ]]; then
   plutil -replace CFBundleShortVersionString -string "${tag#v}" "$APP/Contents/Info.plist"
 fi
-cp Resources/AppIcon.icns "$APP/Contents/Resources/"
+cp Resources/AppIcon.icns Resources/Countries.json "$APP/Contents/Resources/"
 python3 Scripts/sign-app-filter.py "$APP" "$SIGN_ID" "${APP_PROFILE:-}" "${FILTER_PROFILE:-}"
 rm -rf build/Whereabouts.app
 mv "$APP" build/Whereabouts.app

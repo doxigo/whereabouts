@@ -10,6 +10,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var settingsWindow: NSWindow?
     private var edgeLines: [NSWindow] = []
     private var clockTick: Timer?
+    private let headerHighlight = MenuHighlight()
+    private weak var topItem: NSMenuItem?, checksItem: NSMenuItem?, pauseItem: NSMenuItem?
+    private var mainWindowHeight = MainWindow.size.height
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
@@ -29,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         observe { [weak self] in guard let self else { return }; setEdgeLine(monitor.edgeLineVisible) }
         // Re-evaluates on every connection check, system zone change and settings change.
         observe { [weak self] in self?.monitor.announceWarnings() }
+        observe { [weak self] in self?.updateMenuWords() }
+        observe { [weak self] in if let m = self?.monitor, m.setupIsOver { m.endSetup() } }
 
         monitor.start()
         // Timers stall during sleep and ignore clock changes, so redraw (and re-arm) on both.
@@ -43,7 +48,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             MainActor.assumeIsolated { guard let self else { return }; self.setEdgeLine(self.monitor.edgeLineVisible) }
         }
         showStatus()
-        if let tab = Demo.settingsTab { showSettingsTab(tab) }
+        if let page = Demo.settingsPage { showSettings(page) }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // Until the setup has your answers, macOS hasn't asked.
+        if !Demo.enabled, monitor.setup?.saved != false { Task { await monitor.checkMuted() } }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -77,7 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         completion([.banner, .list])
     }
 
-    /// Clicking an alert opens the Status window, which shows every open issue.
+    /// Clicking an alert opens the main window, which says what's wrong and what to do.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                             withCompletionHandler completion: @escaping () -> Void) {
         Task { @MainActor in self.showStatus() }
@@ -95,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     private func statusMark() -> (StampGlyph.Mark, NSColor) {
         let m = monitor
+        if let setup = m.setup, setup.practicing, m.showsSetup { return (setup.stops ? .blocked : .refused, .systemRed) }
         if m.kill.degraded || m.settingsError != nil { return (.unknown, .systemRed) }
         let mark = WhereaboutsCore.statusMark(geo: m.geo.kind, site: m.site.state, blocked: m.kill.active, leaking: m.leaking)
         switch mark {
@@ -154,73 +165,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return clockText(monitor.settings.menuBarClock, home: homeClockZone(monitor.settings, mac: mac), mac: mac, at: Date())
     }
 
-    /// The status window's essentials, a labeled row each: exit, VPN, leak checks, Mac time zone.
-    /// A row that's off carries its tone: red for a leak, orange for a warning.
-    private func shortStatus(_ warnings: [ConsistencyWarning]) -> [MenuHeader.Row] {
-        let m = monitor, loc = m.geo.location
-        // A check turned off isn't listed.
-        func check(_ label: String, disabled: Bool, _ value: String, _ tone: Tone) -> (String, String?, Tone?) {
-            (label, disabled ? nil : value, tone == .error || tone == .warning ? tone : nil)
-        }
-        let rows: [(String, String?, Tone?)] = [
-            ("IP", m.showPublicIP ? loc?.ip : nil, nil),
-            ("Provider", loc?.isp, nil),
-            ("VPN", m.geo.vpnName ?? loc?.isVpn.map { $0 ? "Detected" : "Not detected" }, nil),
-            check("DNS", disabled: m.leak.dns.state == .off, m.leak.dns.label, m.leak.dns.state.tone),
-            check("IPv6", disabled: m.leak.ipv6.state == .off, m.leak.ipv6.label, m.leak.ipv6.state.tone),
-            check("UDP", disabled: m.leak.udp.state == .off, m.leak.udp.label, m.leak.udp.state.tone),
-            ("IP time zone", loc?.timeZone.map(zoneName), nil),
-            ("Mac time zone", zoneName(m.systemTimeZone), warnings.contains { $0.kind == .timeZone || $0.kind == .automaticZone } ? .warning : nil),
-        ]
-        return rows.compactMap { row in row.1.map { MenuHeader.Row(label: row.0, value: $0, tone: row.2) } }
-    }
-
-    private func headerContent() -> MenuHeader.Content {
-        let m = monitor
-        let (mark, color) = statusMark()
-        let checked = m.geo.checkedAt.map { " · checked \($0.formatted(.relative(presentation: .named)))" } ?? ""
-        return MenuHeader.Content(
-            glyph: StampGlyph.image(mark, color: color),
-            title: m.kill.degraded ? "Firewall unverified" : m.settingsError != nil ? "Review settings" : m.kill.active ? (m.kill.held ? "Network restricted" : "Internet blocked") : m.geo.kind == .offline ? "No connection" : m.geo.location?.cityPlace ?? "Location unknown",
-            detail: m.kill.degraded ? "Open Status for details" : m.settingsError != nil ? "Open General settings" : m.kill.active ? (m.kill.verifying ? "Verifying connection" : m.kill.held ? "Network held" : "Kill switch engaged") : m.geoBadge.label + checked,
-            issues: m.connectionIssues,
-            status: m.kill.active ? [] : shortStatus(m.consistency))
-    }
-
     func menuNeedsUpdate(_ menu: NSMenu) {
-        let m = monitor
+        let m = monitor, answer = m.answer()
         menu.removeAllItems()
-        menu.addItem(headerItem(MenuHeader { [unowned self] in headerContent() }) { [weak self] in self?.showStatus() })
-
-        let warnings = m.consistency
-        if !warnings.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(.sectionHeader(title: "Your Mac vs. your connection"))
-            for w in warnings {
-                let item = action(w.title, w.kind.symbol) { [weak self] in
-                    if let tab = w.kind.settingsTab { self?.showSettingsTab(tab) }
-                    else if let url = w.kind.systemPane { NSWorkspace.shared.open(url) }
-                }
-                if #available(macOS 14.4, *) { item.subtitle = w.detail } else { item.toolTip = w.detail }
-                menu.addItem(item)
-            }
-        }
-
-        if m.kill.active {
-            menu.addItem(.separator())
-            menu.addItem(action("Unblock Network", "wifi") { Task { await m.restoreConnection() } })
-        } else if let at = m.kill.reblockAt, m.settings.killSwitch {
-            menu.addItem(.separator())
-            menu.addItem(disabled: "Unblocked — blocks again at \(at.formatted(date: .omitted, time: .shortened)) if still not allowed")
-            menu.addItem(action("Re-arm Kill Switch", "shield") { m.rearmKillSwitch() })
+        // The window's own words and buttons, so the two never disagree.
+        for step in answer.steps where step != .check {
+            let busy = step.busy(m)
+            let item = action(busy ?? step.title, step.symbol) { step.run(m) }
+            if busy != nil { item.action = nil }
+            // The one to press.
+            if step == answer.steps[0] { item.attributedTitle = NSAttributedString(string: item.title, attributes: [.font: NSFont.systemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .semibold)]) }
+            menu.addItem(item)
         }
         menu.addItem(.separator())
-        menu.addItem(action("Check Now", "arrow.clockwise") { Task { await m.checkAll() } })
+        if answer.rows.contains(.checks) {
+            let item = action("", m.clues.contains { $0.id != answer.about && $0.verdict == .differs } ? "exclamationmark.circle" : "checklist") { [weak self] in self?.showStatus(.checks) }
+            menu.addItem(item)
+            checksItem = item
+        }
+        if answer.rows.contains(.unsaved) {
+            menu.addItem(action("Something Couldn’t Be Saved…", "exclamationmark.triangle") { [weak self] in self?.showSettings(.general) })
+        }
+        menu.addItem(action("Check Again", "arrow.clockwise") { Task { await m.checkAll() } })
         if let ip = m.geo.location?.ip {
-            menu.addItem(action(m.showPublicIP ? "Hide Public IP" : "Show Public IP", m.showPublicIP ? "eye.slash" : "eye") { [weak self] in
-                guard m.geo.location?.ip == ip else { return }
-                m.showPublicIP.toggle()
-                if m.showPublicIP { self?.showStatus() }
+            menu.addItem(action("Copy \(ip)", "doc.on.doc") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(ip, forType: .string)
             })
         }
         if let until = m.pausedUntil {
@@ -228,43 +198,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             menu.addItem(action("Resume Now", "play.circle") { m.resume() })
         } else {
             let item = action("Pause for 1 Hour", "pause.circle") { m.pause() }
-            let detail = "No alerts, and the kill switch won't block"
-            if #available(macOS 14.4, *) { item.subtitle = detail } else { item.toolTip = detail }
             menu.addItem(item)
+            pauseItem = item
         }
         if m.installingUpdate {
             menu.addItem(disabled: "Installing Update…")
         } else if let release = m.latestRelease {
             // If it can't install in place, the release page has the disk image.
-            let item = action("\(canInstallUpdates ? "Update to" : "Download") \(release.version)", "arrow.down.circle") {
+            menu.addItem(action("\(canInstallUpdates ? "Update to" : "Download") \(release.version)", "arrow.down.circle",
+                                detail: canInstallUpdates ? "Installs the new version and restarts Whereabouts" : "Opens the release page for manual installation") {
                 Task { if !(await m.installUpdate()) { NSWorkspace.shared.open(release.page) } }
-            }
-            let detail = canInstallUpdates ? "Installs the new version and restarts Whereabouts" : "Opens the release page for manual installation"
-            if #available(macOS 14.4, *) { item.subtitle = detail } else { item.toolTip = detail }
-            menu.addItem(item)
+            })
         }
         menu.addItem(.separator())
+        menu.addItem(action("Open Whereabouts", "macwindow") { [weak self] in self?.showStatus() })
         menu.addItem(action("Settings…", "gearshape", key: ",") { [weak self] in self?.openSettings() })
         menu.addItem(action("Quit Whereabouts", "power", key: "q") { NSApp.terminate(nil) })
+        updateMenuWords()
+        // Comes last, because its words wrap at the width the other items give the menu.
+        menu.insertItem(headerItem(width: max(310, menu.size.width)), at: 0)
+        updateMenuWords()  // for its label
     }
 
-    /// The header opens the status window. Its title is what VoiceOver reads, and Return runs it too.
-    private func headerItem(_ header: MenuHeader, _ run: @escaping () -> Void) -> NSMenuItem {
-        let view = MenuRowView(rootView: header)
-        view.onClick = run
+    /// The top row follows what happens while the menu is open, so nothing below it may say otherwise: that nothing gives
+    /// you away, for one, when your internet has just been stopped. Only the words change. A new row would move the
+    /// others, and "Go Online Anyway" could end up under the pointer.
+    private func updateMenuWords() {
+        let m = monitor, answer = m.answer(), checks = Clue.title(m.clues, about: answer.about), known = answer.rows.contains(.checks)
+        topItem?.setAccessibilityLabel("\(answer.title). \(answer.detail)")
+        checksItem?.title = known ? checks.text : "See What Changed"
+        checksItem?.badge = known ? NSMenuItemBadge(string: checks.count) : nil
+        // A pause lets go of nothing by itself.
+        pauseItem?.setDetail(m.kill.active ? "No alerts, but your internet stays stopped" : "No alerts, and your internet won’t be stopped")
+    }
+
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) { headerHighlight.on = item?.view != nil }
+
+    /// The answer, with its mark. It opens the main window, on a click or Return.
+    private func headerItem(width: CGFloat) -> NSMenuItem {
+        let open = { [weak self] in self?.showStatus() ?? () }
+        let view = MenuRowView(rootView: MenuHeader(monitor: monitor, highlight: headerHighlight, width: width))
+        view.onClick = open
         view.frame.size = view.fittingSize
         view.autoresizingMask = .width  // stretch to the menu's widest item
-        let item = action("Show Status", "macwindow", run)
+        // A longer title would widen the menu, though it's never drawn.
+        let item = action("Open Whereabouts", "macwindow", open)
         item.view = view
+        topItem = item
         return item
     }
 
-    private func action(_ title: String, _ symbol: String, key: String = "", _ run: @escaping () -> Void) -> NSMenuItem {
+    private func action(_ title: String, _ symbol: String, key: String = "", detail: String? = nil, _ run: @escaping () -> Void) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(MenuAction.fire), keyEquivalent: key)
         let target = MenuAction(run)
         item.target = target
         item.representedObject = target // the item keeps its target alive
         item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        item.setDetail(detail)
         return item
     }
 
@@ -304,51 +294,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // MARK: Windows
 
-    func showStatus() {
+    /// The main window, with one of its rows opened if you ask for it.
+    func showStatus(_ fold: MainWindow.Fold? = nil) {
+        if let fold { monitor.openFold = fold }
         if statusWindow == nil {
-            let root = StatusView().environment(monitor).disclosureGroupStyle(InlineDisclosureStyle())
-            let host = NSHostingController(rootView: root)
-            host.sceneBridgingOptions = [.toolbars, .title]
+            let host = NSHostingController(rootView: MainWindow().environment(monitor))
+            host.sceneBridgingOptions = [.toolbars]
+            // The view says how tall it wants to be, and the map runs up behind the title bar.
+            host.sizingOptions = []
+            host.safeAreaRegions = []
             let window = NSWindow(contentViewController: host)
             window.title = "Whereabouts"
-            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            window.setContentSize(NSSize(width: 440, height: 640))
-            window.contentMinSize = NSSize(width: 390, height: 480)
+            window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.isMovableByWindowBackground = true
+            window.backgroundColor = .textBackgroundColor
+            window.setContentSize(MainWindow.size)
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.center()
-            if !Demo.enabled { window.setFrameAutosaveName("StatusWindow") }
+            if !Demo.enabled { window.setFrameAutosaveName("MainWindow") }
             statusWindow = window
+            fitMainWindow(to: mainWindowHeight)
         }
         present(statusWindow!)
     }
 
+    /// The most the main window can use of the screen it's on.
+    var mainWindowRoom: CGFloat { (statusWindow?.screen ?? .main)?.visibleFrame.height ?? 800 }
+
+    /// As tall as what it says. It grows down from where it is, and moves up only if there's no room below.
+    func fitMainWindow(to height: CGFloat) {
+        mainWindowHeight = height
+        guard let window = statusWindow, let screen = (window.screen ?? .main)?.visibleFrame else { return }
+        var frame = window.frame
+        frame.size.height = min(height.rounded(), screen.height)
+        frame.origin.y = max(window.frame.maxY - frame.height, screen.minY)
+        guard frame != window.frame else { return }
+        guard window.occlusionState.contains(.visible), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return window.setFrame(frame, display: true) }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.2
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+            window.animator().setFrame(frame, display: true)
+        }
+    }
+
+    /// It can't be resized by hand, so on a smaller screen it has to fit by itself.
+    func windowDidChangeScreen(_ notification: Notification) {
+        if notification.object as? NSWindow === statusWindow { fitMainWindow(to: mainWindowHeight) }
+    }
+
     @objc func openSettings() {
-        if settingsWindow == nil {
-            let tabs = NSTabViewController()
-            tabs.tabStyle = .toolbar
-            func tab<V: View>(_ title: String, _ symbol: String, _ view: V) {
-                let root = RecoveryAwareSettings(content: view).environment(monitor)
-                    .textFieldStyle(.field)
-                    .toggleStyle(.switch)
-                    .disclosureGroupStyle(InlineDisclosureStyle())
-                let host = NSHostingController(rootView: root)
-                host.preferredContentSize = NSSize(width: 640, height: 620)
-                host.title = title // becomes the window title
-                let item = NSTabViewItem(viewController: host)
-                item.label = title
-                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
-                tabs.addTabViewItem(item)
-            }
-            tab("General", "gearshape", GeneralSettings())
-            tab("Location", "globe", LocationSettings())
-            tab("Time Zone", "clock", TimeZoneSettings())
-            tab("Sites", "safari", SiteSettings())
-            tab("Protection", "lock.shield", ProtectionSettings())
-            tab("Apps", "app.dashed", SensitiveAppSettings())
-            tab("About", "info.circle", AboutSettings())
-            let window = NSWindow(contentViewController: tabs)
-            window.styleMask = [.titled, .closable, .miniaturizable]
+        let isNew = settingsWindow == nil
+        if isNew {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsWindow().environment(monitor)))
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            // Otherwise there's a strip with a line above the page while another app is in front.
+            window.titlebarAppearsTransparent = true
+            window.title = "Settings"
+            window.setContentSize(SettingsWindow.size)
+            window.contentMinSize = NSSize(width: SettingsWindow.size.width, height: 400)
+            window.contentMaxSize = NSSize(width: SettingsWindow.size.width, height: .greatestFiniteMagnitude)
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.center()
@@ -356,22 +363,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
         present(settingsWindow!)
+        // macOS puts the cursor in the page's first text field, also when that's further down and out of sight.
+        if isNew { settingsWindow!.makeFirstResponder(nil) }
     }
 
     /// Frees a closed window and its SwiftUI views; the next open builds them again.
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
-        if window === statusWindow { monitor.showPublicIP = false; statusWindow = nil }
+        if window === statusWindow {
+            monitor.openFold = nil
+            // With your answers kept there's only the practice left. Before that, it's still there when you come back.
+            if monitor.setup?.saved == true { monitor.endSetup() }
+            statusWindow = nil
+        }
         if window === settingsWindow {
             settingsWindow = nil
             NSApp.setActivationPolicy(.accessory)
         }
     }
 
-    func showSettingsTab(_ tab: String) {
+    func showSettings(_ page: SettingsPage, site: String? = nil) {
+        if let site { monitor.settingsSite = site }
+        monitor.settingsPage = page
         openSettings()
-        let tabs = settingsWindow?.contentViewController as? NSTabViewController
-        if let i = tabs?.tabViewItems.firstIndex(where: { $0.label == tab }) { tabs?.selectedTabViewItemIndex = i }
     }
 
     private func present(_ window: NSWindow) {
@@ -412,86 +426,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 }
 
-/// A SwiftUI menu row that clicks like an item: a view-based item gets no action from a click,
-/// so its view closes the menu and runs it, as AppKit does for any other item.
-private final class MenuRowView<Content: View>: NSHostingView<Content> {
-    var onClick: () -> Void = {}
-
-    override func mouseUp(with event: NSEvent) {
-        enclosingMenuItem?.menu?.cancelTracking()
-        onClick()
-    }
-
-    // The content can change while the menu is open (a check finishing adds an issue line), so the
-    // frame follows it. SwiftUI relays out without invalidating the intrinsic size, so this watches
-    // layout, and resizes on the next turn rather than mid-layout.
-    override func layout() {
-        super.layout()
-        let fit = fittingSize
-        guard fit.height != frame.height || fit.width > frame.width else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            setFrameSize(NSSize(width: max(fit.width, frame.width), height: fit.height))
-        }
-    }
-}
-
-/// The menu's first row: the verdict at full contrast, where a disabled item would grey it out.
-private struct MenuHeader: View {
-    /// Read in `body`, so the header follows the monitor while the menu is open instead of
-    /// showing what it was when the menu opened.
-    let read: () -> Content
-    @State private var hovering = false
-
-    struct Content {
-        var glyph: NSImage
-        var title: String
-        var detail: String
-        var issues: [String]
-        var status: [Row]
-    }
-
-    struct Row {
-        var label: String
-        var value: String
-        /// Set only when the row is off.
-        var tone: Tone?
-    }
-
-    var body: some View {
-        let c = read()
-        HStack(alignment: .top, spacing: 8) {
-            Image(nsImage: c.glyph).padding(.top, 1)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(c.title).font(.system(size: 13, weight: .semibold))
-                Text(c.detail).font(.system(size: 11)).foregroundStyle(.secondary)
-                ForEach(c.issues, id: \.self) { Text($0).font(.system(size: 11)).foregroundStyle(Tone.warning.textColor) }
-                // Labels in a column of their own, so each value is found at a glance.
-                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 2) {
-                    ForEach(c.status, id: \.label) { row in
-                        GridRow {
-                            Text(row.label).foregroundStyle(.secondary)
-                            Text(row.value).foregroundStyle(row.tone?.textColor ?? .primary)
-                        }
-                    }
-                }
-                .font(.system(size: 11)).monospacedDigit()
-                .padding(.top, c.status.isEmpty ? 0 : 5)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // A click opens the status window, so the pointer gets a highlight, as on the other items.
-        .background { RoundedRectangle(cornerRadius: 6).fill(.quaternary).padding(.horizontal, 5).opacity(hovering ? 1 : 0) }
-        .onHover { hovering = $0 }
-    }
-}
-
 private final class MenuAction: NSObject {
     let run: () -> Void
     init(_ run: @escaping () -> Void) { self.run = run }
     @objc func fire() { run() }
+}
+
+private extension NSMenuItem {
+    func setDetail(_ text: String?) {
+        if #available(macOS 14.4, *) { subtitle = text } else { toolTip = text }
+    }
 }
 
 private extension NSMenu {

@@ -84,6 +84,8 @@ import os
                               locations: ["2001:db8::1": Location(countryCode: "XB", isp: "DNS Provider", asn: 64501)])
     check(shared.state == .inconclusive && shared.label.contains("64501") && shared.message.contains("DNS Provider"),
           "a different upstream in the exit country is identified without clearing preflight or claiming a leak")
+    check(shared.message.components(separatedBy: "Lookups to").count == 2 && shared.message.contains("1.1.1.1") && shared.message.contains("8.8.8.8"),
+          "what's true of several servers is said once: \(shared.message)")
     let splitOnly = await assess([split])
     check(splitOnly.state == .unknown, "split DNS alone provides no default resolver")
     let proxy = await assess([ResolverBlock(nameservers: ["127.0.0.1"])], vpn: true)

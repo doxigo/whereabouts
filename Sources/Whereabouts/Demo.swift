@@ -1,9 +1,10 @@
 import Foundation
 
-/// `--demo [safe|blocked]`: made-up state for README screenshots. Nothing is looked up,
-/// saved, announced or blocked, so it can run beside the real app without touching it.
+/// `--demo [safe|blocked|stopped|online|clock|setup]`: made-up state for README screenshots. Nothing is looked up,
+/// saved, announced or blocked, so it can run beside the real app without touching it. Only the practice in `setup`
+/// sends its notification, because you asked for it.
 /// Addresses come from the documentation ranges (RFC 5737 / RFC 3849).
-/// With it, `--settings <Tab>` opens that Settings tab, and `-theme light|dark`
+/// With it, `--settings "Your Rule"` opens that page of Settings, and `-theme light|dark`
 /// (read by UserDefaults from the arguments) fixes the appearance.
 enum Demo {
     static let scenario: String? = {
@@ -11,8 +12,9 @@ enum Demo {
         return value(after: "--demo") ?? "safe"
     }()
     static var enabled: Bool { scenario != nil }
-    static var settingsTab: String? { enabled ? value(after: "--settings") : nil }
+    static var settingsPage: SettingsPage? { enabled ? value(after: "--settings").flatMap(SettingsPage.init) : nil }
     private static var blocked: Bool { scenario == "blocked" }
+    private static var stopped: Bool { scenario == "stopped" }
 
     private static func value(after flag: String) -> String? {
         let args = CommandLine.arguments
@@ -22,6 +24,7 @@ enum Demo {
 
     static var settings: AppSettings {
         var s = AppSettings()
+        if scenario == "setup" { return s }
         s.ruleMode = .allowlist
         s.countries = ["PT", "NL", "DE"]
         s.domains = ["github.com", "wikipedia.org", "example.com"]
@@ -30,55 +33,74 @@ enum Demo {
         s.killSwitch = true
         s.homeTimeZone = "Europe/Lisbon"
         s.homeRegion = "PT"
-        // The warnings compare against this Mac's real region and zone; keep those out of screenshots.
-        s.warnTimeZone = false
-        s.warnAutomaticZone = false
-        s.warnRegion = false
         return s
     }
 
     static var history: [HistoryEntry] {
-        let now = Date().timeIntervalSince1970 * 1000
-        func entry(_ minutesAgo: Double, _ code: String, _ country: String, _ city: String, _ status: HistoryStatus) -> HistoryEntry {
-            HistoryEntry(ts: now - minutesAgo * 60_000, ip: "203.0.113.42", countryCode: code, country: country,
-                         city: city, isp: "Example Transit", isVpn: true, status: status)
+        let now = Date().timeIntervalSince1970 * 1000, day = 1_440.0
+        func entry(_ minutesAgo: Double, _ code: String, _ country: String, _ city: String) -> HistoryEntry {
+            // The same providers and addresses as in `apply`.
+            let (ip, isp) = switch code {
+            case "CA": ("198.51.100.24", "Example Telecom")
+            case "US": ("198.51.100.7", "Example Cloud")
+            default: ("203.0.113.42", "Example Transit")
+            }
+            return HistoryEntry(ts: now - minutesAgo * 60_000, ip: ip, countryCode: code, country: country, city: city, isp: isp,
+                                isVpn: code != "CA", status: settings.countries.contains(code) ? .safe : .violation)
         }
-        var list = [entry(4, "PT", "Portugal", "Lisbon", .safe), entry(52, "US", "United States", "Ashburn", .violation),
-                    entry(95, "NL", "Netherlands", "Amsterdam", .safe), entry(310, "DE", "Germany", "Frankfurt", .safe)]
+        var list = [entry(34, "PT", "Portugal", "Lisbon"), entry(38, "CA", "Canada", "Toronto"), entry(125, "PT", "Portugal", "Lisbon"),
+                    entry(day + 240, "NL", "Netherlands", "Amsterdam"), entry(3 * day + 95, "DE", "Germany", "Berlin")]
+        if stopped || scenario == "online" { list.insert(entry(1, "CA", "Canada", "Toronto"), at: 0) }
+        if blocked { list.insert(entry(1, "US", "United States", "Ashburn"), at: 0) }
         if scenario == "activity" {
-            list.insert(entry(8, "PT", "Portugal", "Lisbon", .safe), at: 1)
-            list.insert(entry(12, "PT", "Portugal", "Lisbon", .unknown), at: 2)
-            list.append(entry(1_500, "GB", "United Kingdom", "Newcastle upon Tyne", .safe))
-            list[list.count - 1].isp = "A deliberately long international telecommunications provider name"
+            // The same place again after a break, an answer that said nothing, and more than the list shows at first.
+            list.insert(entry(8, "PT", "Portugal", "Lisbon"), at: 0)
+            list.insert(HistoryEntry(ts: now - 36 * 60_000, status: .unknown), at: 2)
+            list += [entry(4 * day, "GB", "United Kingdom", "Newcastle upon Tyne"), entry(5 * day, "US", "United States", "Ashburn"),
+                     entry(9 * day, "JP", "Japan", "Tokyo"), entry(12 * day, "PT", "Portugal", "Porto")]
+            list[list.count - 4].isp = "A deliberately long international telecommunications provider name"
         }
-        if blocked { list.insert(entry(1, "US", "United States", "Ashburn", .violation), at: 0) }
         return list
     }
 
     @MainActor static func apply(to m: Monitor) {
+        if scenario == "setup" { m.setup = FirstSetup() }
         if scenario == "timeline" {
             m.timeline = timeline
             m.update { $0.protectionTimeline = true }
         }
         let checked = Date().addingTimeInterval(-40)
-        m.systemTimeZone = "Europe/Lisbon"
+        // What the warnings compare with, so nothing of this Mac shows.
+        m.systemTimeZone = scenario == "clock" ? "America/Toronto" : "Europe/Lisbon"
+        m.systemRegion = "PT"
+        m.systemAccess.automatic = { false }
         // The real name would show in screenshots, and warn if it has the owner's in it.
         m.computerName = ComputerName.Names(name: "MacBook Pro", host: "MacBook-Pro")
+        m.settingsSite = settings.siteRules.first?.domain ?? ""
         if blocked {
             let loc = Location(ip: "198.51.100.7", country: "United States", countryCode: "US", city: "Ashburn",
-                               isp: "Example Cloud", isVpn: true, timeZone: "America/New_York")
-            let reason = "Your IP is outside your allowed countries: United States."
+                               isp: "Example Cloud", isVpn: true, timeZone: "America/New_York", lat: 39.04, lon: -77.49)
+            let reason = "You appear in the United States, which isn’t one of your countries."
             m.geo = GeoStatus(kind: .violation, location: loc, checkedAt: checked, message: reason, vpnName: "WireGuard")
             m.kill = KillSwitchStatus(active: true, reason: reason)
+        } else if stopped || scenario == "online" {
+            let loc = Location(ip: "198.51.100.24", country: "Canada", countryCode: "CA", city: "Toronto",
+                               isp: "Example Telecom", isVpn: false, timeZone: "America/Toronto", lat: 43.65, lon: -79.38)
+            let reason = "You appear in Canada, which isn’t one of your countries."
+            m.geo = GeoStatus(kind: .violation, location: loc, checkedAt: checked, message: reason)
+            m.vpn = UsualVPN(name: "WireGuard", canStart: true)
+            m.kill = stopped ? KillSwitchStatus(active: true, reason: reason)
+                : KillSwitchStatus(reblockAt: Date().addingTimeInterval(Monitor.reblockDelay))
         } else {
             let loc = Location(ip: "203.0.113.42", country: "Portugal", countryCode: "PT", city: "Lisbon",
-                               isp: "Example Transit", isVpn: true, timeZone: "Europe/Lisbon")
+                               isp: "Example Transit", isVpn: true, timeZone: "Europe/Lisbon", lat: 38.72, lon: -9.14)
             m.geo = GeoStatus(kind: .safe, location: loc, checkedAt: checked,
-                              message: "Your IP is in an allowed country: Portugal.", vpnName: "WireGuard")
+                              message: "You appear in Portugal, one of your countries.", vpnName: "WireGuard")
         }
-        m.site = SiteWatchStatus(state: blocked ? .mismatch : .match, browser: "Safari", host: "bank.example", rule: settings.siteRules.first,
-                                 message: blocked ? "bank.example expects Lisbon, Portugal, but you're in Ashburn, United States."
-                                     : "bank.example expects Lisbon, Portugal, and that's where you are.")
+        let place = m.geo.location?.cityPlace ?? "", home = m.geo.kind == .safe
+        m.site = SiteWatchStatus(state: home ? .match : .mismatch, browser: "Safari", host: "bank.example", rule: settings.siteRules.first,
+                                 message: !home ? "bank.example should see you in Lisbon, Portugal, but it sees you in \(place)."
+                                     : "bank.example sees you in \(place), as it should.")
         m.leak = LeakStatus(
             ipv6: ExitCheck(state: .ok, ip: "2001:db8:4a::17", isp: "Example Transit",
                             message: "Your IPv6 exit is in Portugal too."),
@@ -88,21 +110,32 @@ enum Demo {
                           message: "DNS goes through the VPN tunnel."))
         // With the kill switch engaged nothing past the local network answers.
         m.reach = [("github.com", 38), ("wikipedia.org", 52), ("example.com", 61)].map {
-            ReachResult(host: $0.0, status: blocked ? .blocked : .reachable, latencyMs: blocked ? nil : $0.1)
+            ReachResult(host: $0.0, status: blocked || stopped ? .blocked : .reachable, latencyMs: blocked || stopped ? nil : $0.1)
         }
+    }
+
+    /// Nothing is looked up, so a rule you choose is held against the made-up place.
+    @MainActor static func judge(_ m: Monitor) {
+        guard ["setup", "safe"].contains(scenario), let location = m.geo.location else { return }
+        let verdict = evaluateLocation(location, m.settings)
+        m.geo.kind = verdict.kind
+        m.geo.message = verdict.message
+        m.kill.active = verdict.kind == .violation && m.settings.killSwitch
     }
 
     static var timeline: [ProtectionEvent] {
         let now = Date()
         return [
             ProtectionEvent(date: now, category: "Location check",
-                            detail: "ipwho.is metadata: 203.0.113.42 | Lisbon, Portugal | AS64500 | Example Transit. Your IP is in an allowed country: Portugal."),
+                            detail: "",
+                            location: TimelineLocation(place: "Lisbon, Portugal", ip: "203.0.113.42", asn: 64500, isp: "Example Transit",
+                                                       source: "ipwho.is", message: "You appear in Portugal, one of your countries.")),
             ProtectionEvent(date: now.addingTimeInterval(-65), category: "Connection", detail: "Network route changed."),
             ProtectionEvent(date: now.addingTimeInterval(-90), category: "Firewall error",
-                            detail: "Verification could not be set up. Use Unblock Now, then Set Up Now to update the firewall helper."),
+                            detail: "Strict mode could not be set up. Go online anyway, then set it up again under Settings › Your Rule."),
             ProtectionEvent(date: now.addingTimeInterval(-120), category: "Firewall", detail: "Restricted internet while verifying the connection."),
             ProtectionEvent(date: now.addingTimeInterval(-180), category: "Location check", detail: "Location services did not answer while the firewall was active."),
-            ProtectionEvent(date: now.addingTimeInterval(-86400), category: "Recording", detail: "Protection timeline enabled."),
+            ProtectionEvent(date: now.addingTimeInterval(-86400), category: "Recording", detail: "Event log turned on."),
         ]
     }
 }

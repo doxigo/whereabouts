@@ -15,7 +15,7 @@ enum StampGlyph {
             case .admitted: "location allowed"
             case .refused: "location not allowed"
             case .leak: "location leak detected"
-            case .blocked: "network blocked by the kill switch"
+            case .blocked: "internet stopped"
             case .unknown: "location unknown"
             case .offline: "offline"
             case .checking: "checking location"

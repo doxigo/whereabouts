@@ -38,15 +38,15 @@ func normalizedLocations(_ locations: [SiteLocation]) -> [SiteLocation] {
 }
 
 func profileVerdict(_ location: Location, _ profile: ConnectionProfile) -> Verdict {
-    guard profile.isComplete else { return Verdict(kind: .unknown, message: "Complete the location and ASN rules for \(profile.name).") }
+    guard profile.isComplete else { return Verdict(kind: .unknown, message: "The connection profile \(profile.name) needs a place and a network number.", reason: .profile) }
     let countries = profile.locations.filter { $0.countryCode == location.countryCode }
     if !countries.isEmpty, countries.allSatisfy({ $0.city != nil }), location.city?.isEmpty != false {
-        return Verdict(kind: .unknown, message: "The provider did not return a city for profile \(profile.name).")
+        return Verdict(kind: .unknown, message: "The provider did not return a city for profile \(profile.name).", reason: .profile)
     }
     guard locationSatisfies(location, SiteRule(domain: "", locations: profile.locations)) else {
         return Verdict(kind: .violation, message: "\(location.cityPlace) does not match profile \(profile.name).", reason: .profile)
     }
-    guard let asn = location.asn else { return Verdict(kind: .unknown, message: "The provider did not return an ASN for profile \(profile.name).") }
+    guard let asn = location.asn else { return Verdict(kind: .unknown, message: "The provider did not return an ASN for profile \(profile.name).", reason: .profile) }
     guard profile.asns.contains(asn) else {
         return Verdict(kind: .violation, message: "AS\(asn) is not allowed by profile \(profile.name).", reason: .profile)
     }
@@ -71,47 +71,36 @@ struct ConnectionProfileSettings: View {
     @State private var draft: ConnectionProfile?
 
     var body: some View {
-        Section {
-            Toggle(isOn: m.binding(\.connectionProfilesEnabled)) {
-                Text("Check against a connection profile")
-                Text("Require both a matching location and an allowed network number (ASN).")
-            }
+        SettingsForm(SettingsPage.profiles.rawValue, "A place and a network that belong together, such as your work VPN. Both have to be right.") { Section {
+            Toggle(isOn: m.binding(\.connectionProfilesEnabled)) { Setting("Use a connection profile", "On top of your countries and providers.") }
             if m.settings.connectionProfilesEnabled {
-                Toggle("Select automatically", isOn: m.binding(\.automaticProfiles))
+                Toggle("Pick the right one by itself", isOn: m.binding(\.automaticProfiles))
                 if m.settings.automaticProfiles {
-                    LabeledContent("Matched profile", value: m.effectiveSettings.activeProfile?.name ?? "No unique match")
-                    Text("Add a VPN service or trusted public IPv4 when editing a profile. All supplied conditions must match exactly one profile. Otherwise the connection is unverified.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    LabeledContent("In use now", value: m.effectiveSettings.activeProfile?.name ?? "No single match")
+                    Text("It goes by the VPN service or public address you enter for each profile. If not exactly one fits, your connection can’t be confirmed.")
+                        .font(.callout).foregroundStyle(Color.quiet)
                 } else if !m.settings.connectionProfiles.isEmpty {
-                    Picker("Active profile", selection: m.binding(\.activeProfileID)) {
+                    Picker("Profile in use", selection: m.binding(\.activeProfileID)) {
                         Text("Choose a profile").tag(Optional<UUID>.none)
                         ForEach(m.settings.connectionProfiles) { Text($0.name).tag(Optional($0.id)) }
                     }
                 }
                 if !m.settings.automaticProfiles && m.settings.activeProfile == nil {
-                    Text(m.settings.connectionProfiles.isEmpty ? "Add a profile to verify this connection. Its status is unknown until a profile is active." : "Choose an active profile to verify this connection.")
+                    Text(m.settings.connectionProfiles.isEmpty ? "Add a profile first. Until then your connection can’t be confirmed." : "Choose one. Until then your connection can’t be confirmed.")
                         .foregroundStyle(Tone.warning.textColor)
                 }
             }
             ForEach(m.settings.connectionProfiles) { profile in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text(profile.name).bold()
-                        Text(profile.locations.map(\.label).joined(separator: ", ")).foregroundStyle(.secondary)
-                        Text(profile.asns.map { "AS\($0)" }.joined(separator: ", ")).font(.caption)
-                    }
-                    Spacer()
+                LabeledContent {
                     Button("Edit…") { draft = profile }.accessibilityLabel("Edit \(profile.name)")
-                    Button("Remove") { m.update { $0.connectionProfiles.removeAll { $0.id == profile.id } } }
-                        .accessibilityLabel("Remove \(profile.name)")
+                } label: {
+                    Setting(profile.name, "In " + SiteRule(domain: "", locations: profile.locations).requirement + ", on " + profile.asns.map { "AS\($0)" }.formatted(.list(type: .or)))
                 }
             }
-            Button("Add Profile…", systemImage: "plus") { draft = ConnectionProfile() }
-        } header: {
-            Text("Connection profiles")
+            Button("Add Profile…") { draft = ConnectionProfile() }
         } footer: {
-            Footer("Profiles add to your country and provider rules. Turning checks off keeps your profiles saved.")
-        }
+            Footer("Turning this off keeps your profiles.")
+        } }
         .sheet(item: $draft) { profile in
             ConnectionProfileEditor(profile: profile) { saved in
                 m.update { settings in
@@ -139,54 +128,78 @@ private struct ConnectionProfileEditor: View {
     private var valid: Bool {
         !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !locations.isEmpty && parseASNs(asns) != nil && normalizedAppIP(trusted) != nil
     }
+    private var isNew: Bool { !m.settings.connectionProfiles.contains { $0.id == profile.id } }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Connection profile").font(.headline)
+        VStack(spacing: 0) {
             Form {
-                LabeledContent("Profile name") {
-                    TextField("Profile name", text: $profile.name, prompt: Text("e.g. Work VPN"))
-                        .labelsHidden().textFieldStyle(.field).frame(maxWidth: 280)
-                }
-                ForEach(profile.locations, id: \.key) { location in
-                    RemovableRow(name: location.label, onRemove: { profile.locations.removeAll { $0.key == location.key } }) { Text(location.label) }
-                }
-                HStack {
-                    CountryPicker(title: pending.country.flatMap(Countries.name) ?? "Choose Country...") { pending.country = $0 }
-                    TextField("City", text: $pending.city, prompt: Text("City (optional)")).labelsHidden().textFieldStyle(.field)
-                    Button("Add") { pending.add(to: &profile.locations) }.disabled(pending.country == nil)
-                }
-                LabeledContent("Allowed ASNs") {
-                    TextField("Allowed ASNs", text: $asns, prompt: Text("AS64500, AS64501"))
-                        .labelsHidden().textFieldStyle(FieldStyle(invalid: !asns.isEmpty && parseASNs(asns) == nil)).frame(maxWidth: 280)
-                }
-                Text("Use exact network numbers, separated by commas. A country with no city allows that whole country.")
-                    .font(.caption).foregroundStyle(.secondary)
-                if !asns.isEmpty && parseASNs(asns) == nil {
-                    Text("Enter valid AS numbers from 1 to 4294967295.").foregroundStyle(Tone.error.textColor)
-                }
-                Section("Automatic selection (optional)") {
-                    TextField("Connected macOS VPN service", text: $service).textFieldStyle(.field)
-                    TextField("Trusted public IPv4", text: $trusted).textFieldStyle(FieldStyle(invalid: normalizedAppIP(trusted) == nil))
-                    if normalizedAppIP(trusted) == nil {
-                        Text("Enter one IPv4 address or leave it empty.").foregroundStyle(Tone.error.textColor)
+                Section {
+                    LabeledContent("Name") {
+                        TextField("Name", text: $profile.name, prompt: Text("e.g. Work VPN")).labelsHidden().textFieldStyle(.field).frame(width: 240)
                     }
-                    Text("Use the service name in macOS VPN settings. A running VPN app alone does not count.")
-                        .font(.caption).foregroundStyle(.secondary)
+                    if let location = m.geo.location, let code = location.countryCode, let asn = location.asn {
+                        LabeledContent {
+                            Button("Fill In") {
+                                profile.locations = [SiteLocation(countryCode: code, country: location.country ?? code, city: location.city)]
+                                pending = PendingSiteLocation()
+                                asns = "AS\(asn)"
+                            }
+                        } label: { Setting("Use the connection you have now", "Replaces the place and the network number below.") }
+                    }
+                } header: {
+                    SheetTitle(isNew ? "New connection profile" : "Connection profile")
                 }
-                if let location = m.geo.location, let code = location.countryCode, let asn = location.asn {
-                    Button("Replace With Current Location and ASN") {
-                        profile.locations = [SiteLocation(countryCode: code, country: location.country ?? code, city: location.city)]
-                        pending = PendingSiteLocation()
-                        asns = "AS\(asn)"
+                Section {
+                    if !profile.locations.isEmpty { Chips(items: profile.locations.map { ($0.key, $0.label) }) { key in profile.locations.removeAll { $0.key == key } } }
+                    HStack {
+                        CountryPicker(title: pending.country.map { Countries.name($0) ?? $0 } ?? "Choose Country…") { pending.country = $0 }
+                        TextField("City", text: $pending.city, prompt: Text("City (optional)")).labelsHidden().textFieldStyle(.field)
+                        Button("Add") { pending.add(to: &profile.locations) }.disabled(pending.country == nil)
+                    }
+                    LabeledContent {
+                        TextField("Network numbers", text: $asns, prompt: Text("e.g. AS64500, AS64501"))
+                            .labelsHidden().textFieldStyle(FieldStyle(invalid: !asns.isEmpty && parseASNs(asns) == nil)).frame(width: 240)
+                    } label: {
+                        Text("Network numbers")
+                        if !asns.isEmpty && parseASNs(asns) == nil {
+                            Text("Enter numbers like AS64500, with commas between them.").foregroundStyle(Tone.error.textColor)
+                        } else {
+                            Text("Of your VPN or provider (ASN).").foregroundStyle(Color.quiet)
+                        }
+                    }
+                } header: {
+                    Text("What has to be right")
+                }
+                Section("Recognize it by (optional)") {
+                    LabeledContent {
+                        TextField("VPN service", text: $service, prompt: Text("e.g. WireGuard")).labelsHidden().textFieldStyle(.field).frame(width: 240)
+                    } label: { Setting("VPN service", "Its name in System Settings › VPN.") }
+                    LabeledContent {
+                        TextField("Public IPv4 address", text: $trusted, prompt: Text("e.g. 203.0.113.10"))
+                            .labelsHidden().textFieldStyle(FieldStyle(invalid: normalizedAppIP(trusted) == nil)).monospacedDigit().frame(width: 240)
+                    } label: {
+                        Text("Public address")
+                        if normalizedAppIP(trusted) == nil {
+                            Text("Enter four numbers from 0 to 255, with dots between them.").foregroundStyle(Tone.error.textColor)
+                        } else {
+                            Text("If it’s always the same one (IPv4).").foregroundStyle(Color.quiet)
+                        }
                     }
                 }
             }
             .formStyle(.grouped)
             HStack {
+                if !isNew {
+                    Button("Remove Profile", role: .destructive) {
+                        m.update { $0.connectionProfiles.removeAll { $0.id == profile.id } }
+                        dismiss()
+                    }
+                } else if !valid {
+                    Text("Enter a name, a country and a network number.").foregroundStyle(Color.quiet)
+                }
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save") {
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(isNew ? "Add Profile" : "Save") {
                     profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     profile.locations = locations
                     profile.asns = parseASNs(asns) ?? []
@@ -196,10 +209,13 @@ private struct ConnectionProfileEditor: View {
                     profile.trustedIPv4 = address == "" ? nil : address
                     onSave(profile)
                     dismiss()
-                }.disabled(!valid).keyboardShortcut(.defaultAction)
+                }
+                .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent).tint(.home)
+                .disabled(!valid)
             }
+            .padding()
         }
-        .padding().frame(width: 540, height: 550)
+        .frame(width: 540, height: 590)
         .onAppear {
             asns = profile.asns.map { "AS\($0)" }.joined(separator: ", ")
             trusted = profile.trustedIPv4 ?? ""

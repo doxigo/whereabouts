@@ -13,7 +13,7 @@ struct ProtectionEvent: Codable, Identifiable, Equatable {
         switch category {
         case "Location check": "location"
         case "Connection": "network"
-        case "Firewall": "lock.shield"
+        case "Firewall": "hand.raised"
         case "Firewall error": "exclamationmark.triangle"
         case "Site rule": "safari"
         case "Confirmation": "checkmark.bubble"
@@ -69,21 +69,14 @@ struct ProtectionTimelineSettings: View {
     @State private var confirmingClear = false
 
     var body: some View {
-        Section {
-            Toggle(isOn: m.binding(\.protectionTimeline)) {
-                Text("Record protection timeline")
-                Text("Keep route changes, location checks, rule results and firewall actions on this Mac.")
-            }
+        SettingsForm(SettingsPage.events.rawValue, "What Whereabouts checked and did, to look back at later.") { Section {
+            Toggle(isOn: m.binding(\.protectionTimeline)) { Setting("Record events", m.settings.privacyMode ? "Paused by privacy mode." : "Network changes, checks, what your rules said, and when the internet was stopped.") }
             .disabled(m.settings.privacyMode)
             if let error = m.timelineError {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.error.textColor)
-            }
-            if m.settings.privacyMode {
-                Text("Privacy mode pauses recording.").foregroundStyle(.secondary)
+                Problem(error)
             }
             if m.timeline.isEmpty {
-                Text(m.settings.recordsTimeline ? "Waiting for the first event." : "No events recorded.")
-                    .foregroundStyle(.secondary)
+                Text(m.settings.recordsTimeline ? "Waiting for the first event." : "Nothing recorded yet.").foregroundStyle(Color.quiet)
             } else {
                 LabeledContent {
                     Button("View Events…") { showing = true }
@@ -93,13 +86,12 @@ struct ProtectionTimelineSettings: View {
                     Text("\(m.timeline.count) recorded \(m.timeline.count == 1 ? "event" : "events")")
                 }
             }
-        } header: { Text("Protection timeline") }
-        footer: { Footer("Up to 500 events stay on this Mac, including IP addresses and checked domains. Turning recording off keeps them until they expire or you clear them.") }
+        } footer: { Footer("Up to 500 stay on this Mac, with the addresses and websites in them. Turning this off keeps what’s there.") } }
         .alert("Clear all recorded events?", isPresented: $confirmingClear) {
             Button("Cancel", role: .cancel) {}
             Button("Clear Events", role: .destructive) { m.clearTimeline() }
         } message: {
-            Text("This permanently deletes the saved protection timeline.")
+            Text("This permanently deletes them from this Mac.")
         }
         .sheet(isPresented: $showing) {
             ProtectionTimelineView()
@@ -113,7 +105,6 @@ private struct ProtectionTimelineView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var category = ""
-    @State private var showIPs = false
 
     private var calendar: Calendar {
         var calendar = Calendar.current
@@ -134,18 +125,14 @@ private struct ProtectionTimelineView: View {
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Protection timeline").font(.title2.weight(.semibold))
-                        Text("Connection checks and protection activity").font(.callout).foregroundStyle(Color.primary.opacity(0.75))
-                    }
+                HStack {
+                    Text("Recorded events").font(.system(size: 17, weight: .bold)).accessibilityAddTraits(.isHeader)
                     Spacer()
-                    Button(showIPs ? "Hide IPs" : "Show IPs") { showIPs.toggle() }
                     Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
                 }
                 HStack(spacing: 12) {
                     TextField("Search events", text: $query).textFieldStyle(.searchField)
-                        .accessibilityLabel("Search timeline events")
+                        .accessibilityLabel("Search events")
                     Picker("Event type", selection: $category) {
                         Text("All events").tag("")
                         ForEach(Array(Set(m.timeline.map(\.category))).sorted(), id: \.self) { Text($0).tag($0) }
@@ -160,10 +147,10 @@ private struct ProtectionTimelineView: View {
                 ContentUnavailableView {
                     Label(m.timeline.isEmpty ? "No events yet" : "No matching events", systemImage: "clock.arrow.circlepath")
                 } description: {
-                    Text(m.timeline.isEmpty ? "Recorded connection checks and protection activity will appear here."
+                    Text(m.timeline.isEmpty ? "Checks and stops show up here once recording is on."
                          : "Try another search or choose a different event type.")
                 } actions: {
-                    if !m.timeline.isEmpty { Button("Reset Filters") { query = ""; category = "" } }
+                    if !m.timeline.isEmpty { Button("Show All Events") { query = ""; category = "" } }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -171,7 +158,7 @@ private struct ProtectionTimelineView: View {
                     ForEach(days, id: \.date) { day in
                         Section {
                             ForEach(day.events) { event in
-                                ProtectionTimelineRow(event: event, timeZone: calendar.timeZone, showIPs: showIPs)
+                                ProtectionTimelineRow(event: event, timeZone: calendar.timeZone)
                                     .listRowInsets(EdgeInsets(top: 12, leading: 4, bottom: 12, trailing: 4))
                             }
                         } header: {
@@ -186,17 +173,13 @@ private struct ProtectionTimelineView: View {
             }
             Divider()
             HStack(spacing: 6) {
-                Text("\(events.count) of \(m.timeline.count) events")
-                Text("· Newest first")
+                Text((events.count == m.timeline.count ? "" : "\(events.count) of ") + "\(m.timeline.count) events, newest first")
                 Spacer()
-                Text(m.settings.recordsTimeline ? "Recording on" : "Recording off")
-                Text("· Times: \(m.systemTimeZone)")
+                Text("\(zoneCity(m.systemTimeZone)) time")
             }
             .font(.caption).foregroundStyle(Color.primary.opacity(0.75)).padding(.horizontal, 20).padding(.vertical, 12)
         }
         .frame(width: 680, height: 540)
-        .onChange(of: m.geo.location) { showIPs = false }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in showIPs = false }
         .background(Color(nsColor: .windowBackgroundColor))
     }
 }
@@ -204,7 +187,6 @@ private struct ProtectionTimelineView: View {
 private struct ProtectionTimelineRow: View {
     let event: ProtectionEvent
     let timeZone: TimeZone
-    let showIPs: Bool
 
     var body: some View {
         let location = event.locationDetails
@@ -225,8 +207,7 @@ private struct ProtectionTimelineRow: View {
                         Text(location.source).font(.caption).foregroundStyle(Color.primary.opacity(0.75))
                     }
                 }
-                let detail = location?.message ?? event.detail
-                Text(showIPs ? detail : detail.replacing(/\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/, with: "hidden IP"))
+                Text(location?.message ?? event.detail)
                     .font(.callout).foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let location {
@@ -251,7 +232,7 @@ private struct ProtectionTimelineRow: View {
     }
 
     @ViewBuilder private func metadata(_ location: TimelineLocation) -> some View {
-        if showIPs, let ip = location.ip { Text(ip).monospaced().fixedSize().accessibilityLabel("IP address \(ip)") }
+        if let ip = location.ip { Text(ip).monospaced().fixedSize().accessibilityLabel("IP address \(ip)") }
         if let asn = location.asn { Text("AS" + String(asn)).monospaced().fixedSize() }
         if let isp = location.isp { Text(isp).fixedSize(horizontal: false, vertical: true) }
     }

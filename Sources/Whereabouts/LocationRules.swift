@@ -16,7 +16,7 @@ func evaluateLocation(_ location: Location, _ settings: AppSettings) -> Verdict 
     }
     guard let code = location.countryCode else { return Verdict(kind: .unknown, message: "Unknown country.") }
     let listed = settings.countries.contains(code)
-    let place = location.place
+    let place = Countries.phrase(code)
     let blocklist = settings.ruleMode == .blocklist
     // An empty allowlist is no rule yet, not "everywhere is wrong": picking
     // Allowlist before adding a country must not cut the network.
@@ -24,24 +24,23 @@ func evaluateLocation(_ location: Location, _ settings: AppSettings) -> Verdict 
 
     if blocklist ? listed : (!listed && !unset) {
         return Verdict(kind: .violation,
-                       message: blocklist ? "Your IP is in a blocked country: \(place)." : "Your IP is outside your allowed countries: \(place).",
+                       message: "You appear in \(place), " + (blocklist ? "one of the countries you avoid." : "which isn’t one of your countries."),
                        reason: .country)
     }
     if settings.ispMode == .allowlist, !settings.expectedIsps.isEmpty {
         guard let isp = location.isp, !isp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return Verdict(kind: .unknown, message: "The lookup did not identify your required provider.")
+            return Verdict(kind: .unknown, message: "The lookup did not identify your required provider.", reason: .isp)
         }
         if !ispMatches(isp, settings.expectedIsps) {
-            return Verdict(kind: .violation, message: "Unexpected provider: \(isp) in \(place) isn't one you expect.", reason: .isp)
+            return Verdict(kind: .violation, message: "You’re connected through \(isp), which isn’t one of the providers you allow.", reason: .isp)
         }
     }
     if settings.connectionProfilesEnabled {
         guard let profile = settings.activeProfile else {
-            return Verdict(kind: .unknown, message: settings.automaticProfiles ? "No unique profile matches the connected VPN or trusted network." : "Choose an active connection profile in Location settings.")
+            return Verdict(kind: .unknown, message: settings.automaticProfiles ? "Not exactly one connection profile fits your VPN or address." : "Choose a connection profile under Settings › Advanced.", reason: .profile)
         }
         return profileVerdict(location, profile)
     }
-    return Verdict(kind: .safe, message: settings.countries.isEmpty ? "Your IP is in \(place). No countries are set yet."
-                   : blocklist ? "Your IP is in \(place) — not blocked."
-                   : "Your IP is in an allowed country: \(place).")
+    return Verdict(kind: .safe, message: "You appear in \(place)" + (settings.countries.isEmpty ? ". No country is chosen yet."
+                   : blocklist ? ", which isn’t one of the countries you avoid." : ", one of your countries."))
 }

@@ -27,19 +27,24 @@ struct ProtectionState {
 
     mutating func invalidate() { previousViolation = nil }
 
+    /// Whether a website's own rule asks for a stop where you are.
+    static func asksToStop(_ site: SiteWatchStatus, settings: AppSettings, geo: GeoStatus) -> Bool {
+        guard settings.browserWatch, let rule = site.rule, rule.killSwitch,
+              geo.kind != .offline, geo.kind != .checking, let location = geo.location else { return false }
+        return canEvaluateSite(location, rule: rule) && !locationSatisfies(location, rule)
+    }
+
     static func action(settings: AppSettings, geo: GeoStatus, site: SiteWatchStatus,
                        kill: KillSwitchStatus, paused: Bool) -> ProtectionAction {
         guard settings.killSwitch, !kill.suppressed else { return .none }
         let release = kill.held && (geo.kind == .safe || (kill.verifying && !settings.strictProtection))
         if paused { return release ? .releaseHold : .none }
         var siteReason: String?
-        if settings.browserWatch, let rule = site.rule, rule.killSwitch,
-           geo.kind != .offline, geo.kind != .checking, let location = geo.location,
-           canEvaluateSite(location, rule: rule), !locationSatisfies(location, rule) {
+        if asksToStop(site, settings: settings, geo: geo), let rule = site.rule, let location = geo.location {
             siteReason = site.state == .mismatch ? site.message
-                : "\(site.host ?? rule.domain) requires \(rule.requirement). Your IP is in \(location.cityPlace)."
+                : "\(site.host ?? rule.domain) should see you in \(rule.requirement), but it sees you in \(location.cityPlace)."
         }
-        if let reason = geo.kind == .violation && geo.confirmed != false ? geo.message : siteReason {
+        if let reason = geo.isSlip ? geo.message : siteReason {
             return !kill.active || kill.held || kill.degraded ? .block(reason) : .none
         }
         if kill.active, !kill.held, kill.degraded { return .block(kill.reason ?? "Retrying the firewall block.") }

@@ -42,14 +42,6 @@ import AppFilterPolicy
 
     let profile = ConnectionProfile(name: "Norway", locations: [SiteLocation(countryCode: "NO", country: "Norway", city: "Sandefjord")], asns: [64500])
     let savedApps = Monitor(settings: defaults, history: [], testing: true)
-    savedApps.geo.kind = .safe
-    check(savedApps.connectionBadge.label == "No location rules", "an unchecked location never appears allowed in Status")
-    savedApps.leak.ipv6.state = .leak
-    check(savedApps.connectionBadge.label == "Leak detected", "a leak overrides an allowed location in Status")
-    savedApps.site.state = .mismatch
-    check(savedApps.connectionBadge.label == "Website location mismatch", "a website mismatch outranks a leak in Status")
-    savedApps.kill.active = true
-    check(savedApps.connectionBadge.label == "Internet blocked", "the active firewall takes priority over location and site verdicts")
     await savedApps.setSensitiveApps(["test.B", AppFilter.hostID, "test.A", "", "test.B"], enabled: false)
     check(savedApps.selectedSensitiveApps == ["test.A", "test.B"], "app selection works before filter setup and excludes the monitoring app")
     await savedApps.setSensitiveApps(["test.B"], enabled: false)
@@ -261,28 +253,40 @@ import AppFilterPolicy
     writer.flush()
     check(persisted.last == [], "clearing immediately before quit persists the empty timeline")
 
+    // Recent places: noon today, and what the list says in hours. "Lisbon 9-now", "Lisbon 21-?" when nobody knows until when.
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = TimeZone(secondsFromGMT: 0)!
-    let first = HistoryEntry(ts: 200_000_000, ip: "192.0.2.1", countryCode: "NO", country: "Norway", city: "Sandefjord", isp: "Example", status: .safe)
-    var duplicate = first; duplicate.ts -= 1_000
-    var changed = duplicate; changed.ts -= 1_000; changed.ip = "192.0.2.2"
-    let grouped = activityGroups([first, duplicate, changed], calendar: calendar)
-    check(grouped.count == 2 && grouped[0].entries.count == 2, "activity groups only consecutive identical connection details")
-    check(grouped[0].isExpanded(in: [duplicate.id]) && !grouped[1].isExpanded(in: [duplicate.id]), "a newer matching event keeps only its original activity group open")
-    check(grouped[0].id == duplicate.id, "prepending a matching event keeps the activity row in place")
-    check(activityGroups([first], calendar: calendar)[0].isExpanded(in: [grouped[0].latest.id]), "dropping the oldest event preserves the open group's current anchor")
-    check(grouped.flatMap(\.entries).map(\.id) == [first, duplicate, changed].map(\.id), "activity grouping preserves every entry and its order")
-    for field in ["status", "provider", "day", "vpn"] {
-        var different = duplicate
-        switch field {
-        case "status": different.status = .unknown
-        case "provider": different.isp = "Another provider"
-        case "day": different.ts -= 86_400_000
-        default: different.isVpn = true
-        }
-        check(activityGroups([first, different], calendar: calendar).count == 2, "activity preserves changes in \(field)")
+    let noon = Date(timeIntervalSince1970: 20_000.5 * 86_400)
+    func seen(_ hoursAgo: Double, _ city: String, _ code: String = "PT", _ status: HistoryStatus = .safe, ip: String = "192.0.2.1", isp: String = "Example") -> HistoryEntry {
+        HistoryEntry(ts: (noon.timeIntervalSince1970 - hoursAgo * 3_600) * 1_000, ip: ip, countryCode: code, city: city, isp: isp, status: status)
     }
-    check(activityGroups([], calendar: calendar).isEmpty, "empty activity has no groups")
+    func told(_ history: [HistoryEntry], now: HistoryEntry? = nil) -> [String] {
+        func hour(_ date: Date?) -> String { date.map { "\(calendar.component(.hour, from: $0))" } ?? "?" }
+        return stays(history, now: now, today: noon, calendar: calendar).map { "\($0.entries[0].city ?? "-") \(hour($0.start))-\($0.isNow ? "now" : hour($0.end))" }
+    }
+    let lisbon = seen(0, "Lisbon")
+    check(told([seen(3, "Lisbon"), seen(4, "Toronto", "CA", .violation), seen(6, "Lisbon")], now: lisbon) == ["Lisbon 9-now", "Toronto 8-9", "Lisbon 6-8"],
+          "lookups are told as stays, each until the next one began")
+    let breaks = [seen(1, "Lisbon"), seen(2, "Lisbon", ip: "192.0.2.2", isp: "Another"), seen(3, "Lisbon")]
+    check(told(breaks) == ["Lisbon 9-?"] && told(breaks, now: lisbon) == ["Lisbon 9-now"], "the same place after a break is the same stay, whatever the address or provider")
+    check(stays(breaks, today: noon, calendar: calendar)[0].id == stays(Array(breaks.dropFirst()), now: lisbon, today: noon, calendar: calendar)[0].id,
+          "a stay that goes on keeps its place in the list")
+    check(told([seen(2, "Lisbon"), seen(15, "Lisbon"), seen(40, "Lisbon"), seen(64, "Lisbon")], now: lisbon) == ["Lisbon 10-now", "Lisbon 20-?"],
+          "today is told on its own, and days on end in one place are one stay")
+    check(told([seen(15, "Lisbon")], now: lisbon) == ["Lisbon ?-now", "Lisbon 21-?"], "nobody is said to have been somewhere all night")
+    check(told([seen(2, "Toronto", "CA"), seen(15, "Lisbon")]) == ["Toronto 10-?", "Lisbon 21-?"], "an end on another day isn't claimed")
+    check(told([seen(5, "Toronto", "CA"), seen(4, "Lisbon")]) == ["Toronto 7-?", "Lisbon 8-?"], "a clock that was set back gives no end")
+    check(told([seen(1, "Lisbon", "PT", .violation), seen(2, "Lisbon"), seen(3, "Lisbon", "PT", .unknown)]).count == 3, "a stay is all right, not allowed or unclear, never two of them")
+    check(told([seen(1, "Amsterdam", "NL"), seen(2, "Haarlem", "NL")]) == ["Amsterdam 10-?"], "one address that two lookups name differently is one place")
+    check(told([seen(1, "Amsterdam", "NL"), seen(2, "Haarlem", "NL", ip: "192.0.2.2"), seen(3, "Haarlem", "BE", ip: "192.0.2.2")]).count == 3, "another city or country is another stay")
+    check(told([]).isEmpty, "no history, no stays")
+    let words = [[], [seen(2, "Lisbon")]].map { stays($0, now: lisbon, today: noon, calendar: calendar)[0].times(calendar.timeZone) }
+        + [stays([seen(2, "Lisbon")], today: noon, calendar: calendar)[0].times(calendar.timeZone)]
+    check(words[0] == "Now" && words[1].hasSuffix(" – now") && words[2].hasPrefix("From "), "times say no more than what's known")
+    check(HistoryEntry(ts: 0, countryCode: "SG", city: Countries.name("SG"), status: .safe).place == Countries.name("SG") && HistoryEntry(ts: 0, status: .unknown).place == "Unknown place",
+          "a city that is its country is named once, and no place is called unknown")
+    check(abs((lisbon.spot?.at.lat ?? 0) - 38.7) < 0.2 && seen(0, "sao paulo", "BR").spot?.isCity == true, "the Mac knows where many cities are")
+    check(seen(0, "Lisbon", "US").spot?.isCity != true && seen(0, "Montreal", "CA").spot?.isCity != true, "a city it doesn't know is never put in another city's place")
 
     let leaks = Monitor(settings: AppSettings(), history: [], testing: true)
     var probes = 0

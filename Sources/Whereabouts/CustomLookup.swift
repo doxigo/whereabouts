@@ -42,7 +42,7 @@ struct LookupSettings: View {
     private var invalid: Bool { !input.isEmpty && customEndpoint(input) == nil }
 
     var body: some View {
-        Section {
+        SettingsForm(SettingsPage.lookup.rawValue, "Whereabouts asks public services where you appear. You can have it ask your own instead.") { Section {
             HStack {
                 TextField("HTTPS lookup URL", text: $draft, prompt: Text(verbatim: "https://geo.example.com/lookup"))
                     .labelsHidden().textFieldStyle(FieldStyle(invalid: invalid))
@@ -53,11 +53,10 @@ struct LookupSettings: View {
                 Text("Use HTTPS on port 443 without a password, query or fragment.").foregroundStyle(Tone.error.textColor)
             }
         } header: {
-            Text("Custom location provider")
+            Text("Your own service")
         } footer: {
-            Footer("Use a trusted ipwho.is-compatible service for IPv4 and address metadata. Empty uses built-in providers. Custom lookups never fall back to them. Enabled IPv6, UDP and DNS probes still use public services.")
-        }
+            Footer("It has to answer like ipwho.is. If it doesn’t answer, the public ones aren’t asked instead. The checks for a second address, video calls and website lookups keep using public services.")
+        } }
         .onChange(of: monitor.settings.customLookupURL, initial: true) { draft = monitor.settings.customLookupURL }
-        .disabled(monitor.settingsNeedRecovery)
     }
 }

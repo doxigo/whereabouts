@@ -1,109 +1,178 @@
 import SwiftUI
 
-struct ProtectionDashboard: View {
-    @Environment(Monitor.self) private var monitor
+/// The apps that only get online while your rule holds, and how that's going.
+struct AppProtectionSettings: View {
+    @Environment(Monitor.self) private var m
+    @State private var draftIP = ""
     @State private var lastCheck: (result: PreflightResult, path: Int, ip: String?)?
     @State private var details = false
-    private var filter: SensitiveApps { monitor.sensitiveApps }
-    let addApps: (() -> Void)?
-
-    init(addApps: (() -> Void)? = nil) { self.addApps = addApps }
+    private var filter: SensitiveApps { m.sensitiveApps }
+    private var busy: Bool { filter.busy || filter.preflighting || Demo.enabled }
 
     var body: some View {
-        let report = monitor.preflightReport
-        Section("Protection") {
-            LabeledContent("Mac firewall") { badge(firewallStatus) }
-            LabeledContent("App filter") { badge(filterStatus) }
-            if let date = filter.lastAcknowledgement {
-                LabeledContent("Last filter confirmation") {
-                    Text(date.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
+        let report = m.preflightReport
+        SettingsForm(SettingsPage.apps.rawValue, "The apps you choose only get online while your rule holds. Everything else stays online.") {
+            Section {
+                if filter.team == nil {
+                    Notice("This copy can’t block apps yet", "Blocking needs a copy with a network filter approved by Apple. You can already choose your apps here.")
+                } else {
+                    Toggle(isOn: Binding(get: { filter.enabled }, set: { on in Task { await m.setSensitiveApps(m.selectedSensitiveApps, enabled: on) } })) {
+                        Setting("Protect these apps", status)
+                    }
+                    .disabled(busy || (m.selectedSensitiveApps.isEmpty && !filter.enabled))
                 }
+                ForEach(m.selectedSensitiveApps, id: \.self) { appRow($0, report: report) }
+                Button("Add Apps…") {
+                    let ids = pickApplications()
+                    guard !ids.isEmpty else { return }
+                    Task { await m.setSensitiveApps(m.selectedSensitiveApps + ids, enabled: filter.enabled) }
+                }
+                .disabled(busy)
+            } footer: {
+                if m.settings.killSwitch { Footer("Stop the internet is on under Your Rule, so a slip stops every app, not only these.") }
             }
-            if let error = filter.error {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.error.textColor)
-            }
-            DisclosureGroup(isExpanded: $details) {
-                ForEach(report.signals) { signal in
-                    LabeledContent(signal.id) {
-                        StatusBadge(tone: signal.tone, text: signal.detail)
-                            .help(signal.id == "DNS" ? monitor.leak.dns.message : signal.detail)
+
+            Section("When they get online") {
+                LabeledContent { Button("Open Your Rule") { m.settingsPage = .rule } } label: {
+                    Setting("While your rule holds", m.settings.hasLocationRules ? "Your countries, internet providers and connection profile all count."
+                            : m.settings.sensitiveAppIP.isEmpty ? "You have no rule yet, so these apps would always be blocked." : "You have no rule yet, so only the address below counts.")
+                }
+                LabeledContent {
+                    TextField("Public IPv4 address", text: $draftIP, prompt: Text("e.g. 203.0.113.10"))
+                        .labelsHidden().textFieldStyle(FieldStyle(invalid: cleanIP == nil)).monospacedDigit()
+                        .frame(width: 140).onSubmit(saveIP)
+                    if draftIP != m.settings.sensitiveAppIP { Button(cleanIP == "" ? "Remove" : "Save", action: saveIP).disabled(cleanIP == nil) }
+                } label: {
+                    Text("Only from one address")
+                    if cleanIP == nil {
+                        Text("Enter four numbers from 0 to 255, with dots between them.").foregroundStyle(Tone.error.textColor)
+                    } else {
+                        Text("If your VPN always gives you the same one (IPv4).").foregroundStyle(Color.quiet)
                     }
                 }
-            } label: {
-                Text("Preflight checks")
-            }
-            LabeledContent {
-                Button("Run Preflight") { check(nil) }
-                    .disabled(filter.preflighting || Demo.enabled)
-            } label: {
-                if filter.preflighting {
-                    StatusBadge(tone: .loading, text: "Checking the connection...")
-                } else if let lastCheck, lastCheck.path == monitor.pathChanges, lastCheck.ip == monitor.geo.location?.ip,
-                          !lastCheck.result.passed || report.passed {
-                    let result = lastCheck.result
-                    Label(result.message, systemImage: result.passed ? "checkmark.circle" : "exclamationmark.triangle")
-                        .font(.callout).foregroundStyle(result.passed ? Color.secondary : Tone.warning.textColor)
-                } else {
-                    Text("Test the connection now").font(.callout).foregroundStyle(.secondary)
-                }
-            }
-        }
-        TemporaryFirefoxControls()
-        if addApps != nil || !monitor.selectedSensitiveApps.isEmpty {
-            Section {
                 if filter.team != nil {
                     Toggle(isOn: Binding(get: { filter.requirePreflight }, set: { filter.setRequirePreflight($0) })) {
-                        Text("Require continuous preflight")
-                        Text("Block all selected apps unless location rules pass, the ASN is known, time zones match and enabled leak checks are clear.")
+                        Setting("Only if every check is fine", "Your clock, your network and the leak checks you’ve turned on. Also lets you open the apps from here.")
                     }
-                    .disabled(!filter.enabled || filter.busy || filter.preflighting || Demo.enabled)
+                    .disabled(!filter.enabled || busy)
                 }
-                ForEach(monitor.selectedSensitiveApps, id: \.self) { id in
-                    appRow(id, report: report)
+            }
+
+            Section("How it’s going") {
+                LabeledContent("Internet stop (firewall)") { badge(m.firewallStatus) }
+                LabeledContent("App protection (filter)") { badge(m.filterStatus) }
+                if let date = filter.lastAcknowledgement {
+                    LabeledContent("Last confirmed by the filter", value: date.formatted(date: .abbreviated, time: .standard)).monospacedDigit()
                 }
-                if let addApps {
-                    HStack {
-                        Button("Add Apps...", systemImage: "plus") { addApps() }
-                            .disabled(filter.busy || filter.preflighting || Demo.enabled)
-                        if monitor.selectedSensitiveApps.isEmpty {
-                            Text("Choose the apps you want to protect.").foregroundStyle(.secondary)
+                if let error = filter.error { Problem(error) }
+                LabeledContent {
+                    Button("Check Now") { check(nil) }.disabled(filter.preflighting || Demo.enabled)
+                } label: {
+                    if filter.preflighting {
+                        Setting("Every check", "Checking your connection…")
+                    } else if let lastCheck, lastCheck.path == m.pathChanges, lastCheck.ip == m.geo.location?.ip, !lastCheck.result.passed || report.passed {
+                        Text("Every check")
+                        Text(lastCheck.result.message).foregroundStyle(lastCheck.result.passed ? Color.quiet : Tone.warning.textColor)
+                    } else {
+                        Setting("Every check", "See if everything would be fine right now.")
+                    }
+                }
+                DisclosureGroup("What each check says", isExpanded: $details) {
+                    ForEach(report.signals) { signal in
+                        LabeledContent(signal.label) {
+                            badge((signal.tone, signal.detail)).help(signal.id == "DNS" ? m.leak.dns.message : signal.detail)
                         }
                     }
                 }
-            } header: {
-                Text("Selected apps")
-            } footer: {
-                if filter.team == nil {
-                    Footer("Protected launch requires a build with an Apple-authorized network filter.")
-                } else {
-                    Footer(filter.requirePreflight && filter.enabled
-                           ? "Protected launch runs new checks and waits for the filter. Quit running apps before opening them here. The checks use this Mac's route. An app using its own proxy or tunnel can have a different exit."
-                           : "For protected launch, enable app blocking and continuous preflight in Apps settings. Preflight alone checks the connection once.")
+            }
+
+            Section {
+                DisclosureGroup("Good to know") {
+                    Text("Open a newly added app again, so the connections it already has are covered too. Quitting Whereabouts blocks these apps while protection is on. An app with its own proxy or tunnel can appear somewhere else than Whereabouts checks.")
+                        .foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .onAppear { draftIP = m.settings.sensitiveAppIP }
+    }
+
+    private var status: String {
+        if !filter.status.isEmpty { return filter.status }
+        if filter.busy || filter.enabled { return "Waiting for the network filter…" }
+        return m.selectedSensitiveApps.isEmpty ? "Add an app first." : "Off. Your list is saved."
+    }
+
+    private var cleanIP: String? { normalizedAppIP(draftIP) }
+
+    private func saveIP() {
+        guard let cleanIP else { return }
+        draftIP = cleanIP
+        if cleanIP != m.settings.sensitiveAppIP { m.update { $0.sensitiveAppIP = cleanIP } }
+    }
+
+    private func badge(_ value: (Tone, String)) -> some View { StatusBadge(tone: value.0, text: value.1) }
+
+    private func appRow(_ id: String, report: PreflightReport) -> some View {
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
+        let name = url?.deletingPathExtension().lastPathComponent ?? id
+        let turnsOff = filter.enabled && m.selectedSensitiveApps.count == 1
+        return LabeledContent {
+            if filter.enabled && filter.requirePreflight {
+                Button("Check and Open") { check(id) }
+                    .accessibilityLabel("Check everything and open \(name)")
+                    .disabled(!filter.canLaunch(id) || filter.preflighting || Demo.enabled)
+            }
+            Button(turnsOff ? "Remove and Turn Off" : "Remove") {
+                Task { await m.setSensitiveApps(m.selectedSensitiveApps.filter { $0 != id }, enabled: filter.enabled) }
+            }
+            .disabled(busy)
+            .accessibilityLabel(turnsOff ? "Remove \(name) and turn off app protection" : "Remove \(name)")
+        } label: {
+            HStack {
+                if let url { Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 24, height: 24).accessibilityHidden(true) }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name)
+                    if filter.enabled { Text(appStatus(id, report: report)).font(.callout).foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true) }
                 }
             }
         }
     }
 
-    private func badge(_ value: (Tone, String)) -> some View {
-        StatusBadge(tone: value.0, text: value.1)
+    private func appStatus(_ id: String, report: PreflightReport) -> String {
+        guard filter.apps.contains(id) else { return "Not protected yet" }
+        guard filter.receipt?.applied == true, filter.error == nil, filter.receipt?.allowed == false else { return m.filterStatus.1 }
+        let reason = report.signals.first { ($0.state == .failed || $0.state == .waiting) && (filter.requirePreflight || $0.id == "Location") }
+        return reason.map { "Blocked. \($0.label): \($0.detail)" } ?? "Blocked until your connection is checked again"
     }
 
-    private var firewallStatus: (Tone, String) {
-        let kill = monitor.kill
-        if kill.degraded { return (.error, "Firewall unverified") }
+    private func check(_ id: String?) {
+        details = true
+        lastCheck = nil
+        let path = m.pathChanges
+        Task {
+            let result = if let id { await m.launchProtectedApp(id) } else { await m.runPreflight() }
+            lastCheck = (result, path, m.geo.location?.ip)
+        }
+    }
+}
+
+extension Monitor {
+    var firewallStatus: (Tone, String) {
+        if kill.degraded { return (.error, "Not confirmed") }
         if kill.error != nil { return (.error, "Needs attention") }
         if kill.active { return (.warning, kill.held ? "Restricted" : "Blocking") }
-        if !monitor.settings.killSwitch { return (.neutral, "Off") }
-        if kill.needsSetup { return (.warning, "Setup required") }
-        if monitor.pausedUntil != nil || kill.suppressed { return (.warning, "Paused") }
-        if monitor.geo.kind == .checking { return (.loading, "Checking") }
-        return (.neutral, monitor.settings.strictProtection ? "Strict mode armed" : "Armed")
+        if !settings.killSwitch { return (.neutral, "Off") }
+        if kill.needsSetup { return (.warning, "Needs setting up") }
+        if pausedUntil != nil || kill.suppressed { return (.warning, "Paused") }
+        if geo.kind == .checking { return (.loading, "Checking") }
+        return (.neutral, settings.strictProtection ? "Ready, strict" : "Ready")
     }
 
-    private var filterStatus: (Tone, String) {
-        if filter.team == nil { return (.neutral, "Unavailable in this build") }
+    var filterStatus: (Tone, String) {
+        let filter = sensitiveApps
+        if filter.team == nil { return (.neutral, "Not in this copy") }
         if filter.error != nil { return (.error, "Needs attention") }
-        if filter.busy { return (.loading, "Configuring") }
+        if filter.busy { return (.loading, "Setting up") }
         if !filter.enabled { return (.neutral, "Off") }
         guard let receipt = filter.receipt, receipt.applied, receipt.received.duration(to: .now) < .seconds(15) else {
             return (.warning, "Waiting for confirmation")
@@ -112,63 +181,23 @@ struct ProtectionDashboard: View {
         guard receipt.confirms(filter.checkedAt, since: 0) else { return (.warning, "Approval expired") }
         return (.success, "Allowing connections")
     }
-
-    private func appRow(_ id: String, report: PreflightReport) -> some View {
-        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)
-        let name = url?.deletingPathExtension().lastPathComponent ?? id
-        let turnsOff = filter.enabled && monitor.selectedSensitiveApps.count == 1
-        return HStack {
-            if let url, addApps != nil {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable()
-                    .frame(width: 24, height: 24).accessibilityHidden(true)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text(name).fontWeight(.medium)
-                Text(appDetail(id, report: report)).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-            if filter.enabled && filter.requirePreflight {
-                Button("Protected Launch") { check(id) }
-                    .accessibilityLabel("Launch \(name) with protection")
-                    .disabled(!filter.canLaunch(id) || filter.preflighting || Demo.enabled)
-            }
-            if addApps != nil {
-                Button(turnsOff ? "Remove and Turn Off" : "Remove") {
-                    Task { await monitor.setSensitiveApps(monitor.selectedSensitiveApps.filter { $0 != id }, enabled: filter.enabled) }
-                }
-                .disabled(filter.busy || filter.preflighting || Demo.enabled)
-                .accessibilityLabel(turnsOff ? "Remove \(name) and turn off app protection" : "Remove \(name)")
-            }
-        }
-    }
-
-    private func appDetail(_ id: String, report: PreflightReport) -> String {
-        guard filter.enabled, filter.apps.contains(id) else { return "Saved only. App blocking is off." }
-        guard filter.receipt?.applied == true, filter.error == nil else { return filterStatus.1 }
-        if filter.receipt?.allowed == false {
-            if let reason = report.signals.first(where: { signal in
-                (signal.state == .failed || signal.state == .waiting) && (filter.requirePreflight || signal.id == "Location")
-            }) {
-                return "Blocked. \(reason.id) · \(reason.detail)"
-            }
-            return "Blocked. Waiting for fresh network approval."
-        }
-        return filterStatus.1
-    }
-
-    private func check(_ id: String?) {
-        details = true
-        lastCheck = nil
-        let path = monitor.pathChanges
-        Task {
-            let result = if let id { await monitor.launchProtectedApp(id) } else { await monitor.runPreflight() }
-            lastCheck = (result, path, monitor.geo.location?.ip)
-        }
-    }
 }
 
 private extension PreflightSignal {
+    /// As Technical details calls it.
+    var label: String {
+        switch id {
+        case "Location": "Where you appear"
+        case "ASN": "Network number (ASN)"
+        case "Time zone": "This Mac’s clock"
+        case "DNS": "Website lookups (DNS)"
+        case "IPv6": "Second address (IPv6)"
+        case "UDP": "Video calls (UDP)"
+        case "Firewall": "Internet stop (firewall)"
+        default: id
+        }
+    }
+
     var tone: Tone {
         switch state {
         case .passed: .success

@@ -23,7 +23,14 @@ enum MenuBarDisplay: String, Codable, CaseIterable {
 /// The menu-bar clock always shows home time; `away` shows it only while the Mac is on another zone.
 enum MenuBarClock: String, Codable, CaseIterable {
     case away, time, day, date
-    var label: String { self == .away ? "Only when away" : rawValue.capitalized }
+    var label: String {
+        switch self {
+        case .away: "Only when it differs"
+        case .time: "Always"
+        case .day: "Always, with the day"
+        case .date: "Always, with the date"
+        }
+    }
 }
 
 struct AlertPrefs: Codable, Equatable {
@@ -79,10 +86,31 @@ struct SiteRule: Codable, Equatable, Identifiable {
     var killSwitch = false
     var id: String { domain }
 
+    /// As it reads after "in": "the Netherlands or Lisbon, Portugal".
     var requirement: String {
-        let parts = locations.map(\.label)
+        let parts = locations.map { $0.city == nil ? Countries.phrase($0.countryCode) : $0.label }
         guard parts.count > 1 else { return parts.first ?? "an allowed location" }
         return parts.dropLast().joined(separator: ", ") + " or " + parts.last!
+    }
+
+    /// The same without the country of a city.
+    var places: [String] { locations.map { $0.city ?? Countries.phrase($0.countryCode) } }
+
+    /// The countries on its list, each once.
+    var countries: [String] { locations.map(\.countryCode).reduce(into: []) { if !$0.contains($1) { $0.append($1) } } }
+
+    /// The only cities that count in a country. Empty means anywhere in it.
+    func cities(in code: String) -> [String] {
+        let there = locations.filter { $0.countryCode == code }
+        return there.contains { $0.city == nil } ? [] : there.compactMap(\.city)
+    }
+
+    /// Puts a country on the list, or changes which of its cities count. It keeps its place there.
+    mutating func allow(_ code: String, cities: [String] = []) {
+        let at = locations.firstIndex { $0.countryCode == code } ?? locations.count, name = Countries.name(code) ?? code
+        locations.removeAll { $0.countryCode == code }
+        let anywhere = SiteLocation(countryCode: code, country: name)
+        locations.insert(contentsOf: cities.isEmpty ? [anywhere] : cities.map { SiteLocation(countryCode: code, country: name, city: $0) }, at: at)
     }
 }
 
@@ -304,6 +332,10 @@ struct GeoStatus: Equatable {
     var confirmed: Bool?
     /// The VPN that's actually up, named by the machine rather than the IP provider.
     var vpnName: String?
+    /// The VPN that a connection profile was picked by. It can be connected without being the way out.
+    var vpnService: String?
+    /// A place you don't allow, and no second lookup that says otherwise.
+    var isSlip: Bool { kind == .violation && confirmed != false }
 }
 
 enum HistoryStatus: String, Codable { case safe, violation, unknown }
@@ -350,8 +382,9 @@ struct ExitCheck {
     var state: ExitState
     var ip: String?
     var isp: String?
+    var countryCode: String?
     var message: String
-    /// Why the state is `unknown`, in a word or two: the menu has no room for `message`.
+    /// Why the state is `unknown`, in a word or two: App Protection's list has no room for `message`.
     var reason: String?
 
     var label: String { reason ?? state.label }
@@ -367,6 +400,7 @@ struct DnsResolver {
 }
 
 struct DnsCheck {
+    static let differentExit = "Different DNS exit"
     var state: DnsState
     var resolvers: [DnsResolver] = []
     var message: String
@@ -385,6 +419,8 @@ struct LeakStatus {
 struct KillSwitchStatus {
     var active = false
     var reason: String?
+    /// The website it's for, if it wasn't a slip. `Monitor.stopSite` is what to ask.
+    var site: SiteWatchStatus?
     /// The setting is on but the installed helper is missing or outdated.
     var needsSetup = false
     var degraded = false
@@ -396,12 +432,14 @@ struct KillSwitchStatus {
     /// so the VPN can reconnect. At that time it blocks again if the location still isn't allowed.
     var reblockAt: Date?
     var suppressed: Bool { reblockAt != nil }
+    func minutesLeft(at now: Date) -> Int? { reblockAt.map { max(1, Int(($0.timeIntervalSince(now) / 60).rounded(.up))) } }
 }
 
 // MARK: - Countries
 
 enum Countries {
     static let all: [(code: String, name: String)] = Locale.Region.isoRegions
+        .filter(\.subRegions.isEmpty) // not the European Union: nobody appears there, only in one of its countries
         .map(\.identifier)
         .filter { $0.count == 2 && $0.allSatisfy(\.isLetter) }
         .compactMap { code in Locale.current.localizedString(forRegionCode: code).map { (code, $0) } }
@@ -410,6 +448,17 @@ enum Countries {
     static func name(_ code: String?) -> String? {
         code.flatMap { Locale.current.localizedString(forRegionCode: $0) }
     }
+
+    /// The name as it reads in a sentence: "in the Netherlands", "in Portugal".
+    static func phrase(_ code: String) -> String {
+        let name = name(code) ?? code
+        let takesThe = ["United ", "Islands", "Republic", "Territor"].contains { name.contains($0) }
+            || ["NL", "BQ", "PH", "BS", "GM", "MV", "SC", "KM"].contains(code)
+        return takesThe ? "the \(name)" : name
+    }
+
+    /// Where you should be, after "until you appear".
+    static func back(_ codes: [String]) -> String { codes.count == 1 ? "in \(phrase(codes[0]))" : "somewhere you allow" }
 
     static func flag(_ code: String?) -> String {
         guard let code, code.count == 2, code.allSatisfy({ $0.isASCII && $0.isLetter }) else { return "🏳️" }

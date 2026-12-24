@@ -151,7 +151,7 @@ extension Monitor {
     }
 }
 
-struct TemporaryFirefoxControls: View {
+struct TemporaryFirefoxSettings: View {
     @Environment(Monitor.self) private var monitor
     @State private var options = FirefoxOptions()
     @State private var installed: [FirefoxEdition] = []
@@ -160,38 +160,43 @@ struct TemporaryFirefoxControls: View {
     var body: some View {
         let filter = monitor.sensitiveApps
         let selected = filter.enabled && filter.apps.contains(options.edition.rawValue)
-        Section {
-            if let error = monitor.firefoxCleanupError {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Tone.error.textColor)
-            }
-            if monitor.firefoxLocationOutdated {
-                Label("The connection changed. Quit temporary Firefox and reopen it to refresh the shared location.",
-                      systemImage: "exclamationmark.triangle").foregroundStyle(Tone.warning.textColor)
-            }
-            DisclosureGroup("Temporary Firefox session") {
-                if installed.isEmpty {
-                    Text("Install Firefox, Firefox Developer Edition or Firefox Nightly to open a temporary profile.")
-                } else {
-                    Picker("Browser", selection: $options.edition) {
-                        ForEach(installed, id: \.self) { Text($0.title).tag($0) }
+        SettingsForm(SettingsPage.firefox.rawValue, "Opens Firefox with a new, private profile that’s deleted when you quit it.") {
+            Group {
+                Section {
+                    if let error = monitor.firefoxCleanupError { Problem(error) }
+                    if monitor.firefoxLocationOutdated { Notice("Your connection changed", "Quit temporary Firefox and open it again, so websites get the new place.") }
+                    if installed.isEmpty {
+                        Text("Install Firefox first. Developer Edition and Nightly work too.").foregroundStyle(Color.quiet)
+                    } else {
+                        Picker("Browser", selection: $options.edition) {
+                            ForEach(installed, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        Picker(selection: $options.dns) {
+                            ForEach(FirefoxDNS.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        } label: { Setting("Website lookups through", "Encrypted, so your network can’t read them (DNS over HTTPS).") }
+                        Toggle(isOn: $options.offerLocation) { Setting("Let websites ask where you are", "If you allow it, they get about where you appear, not where you really are.") }
                     }
-                    Picker("Encrypted DNS", selection: $options.dns) {
-                        ForEach(FirefoxDNS.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                    Toggle("Offer the exit's approximate location to sites", isOn: $options.offerLocation)
-                    Text("A new private profile disables WebRTC and uses DNS over HTTPS. Sites need your permission to see the exit coordinates. Restart the session if the exit changes.")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Text(selected ? "Protected launch requires continuous preflight. Quit the browser first."
-                                  : "One-time preflight only. The app filter won't protect this browser. Quit it before opening a session.")
-                        .font(.callout).foregroundStyle(selected ? Color.secondary : Tone.warning.textColor)
-                    Button(selected ? "Protected Launch" : "Run Preflight and Open") {
-                        result = nil
-                        let request = options
-                        Task { result = await monitor.launchTemporaryFirefox(request, protected: selected) }
-                    }
-                    .disabled(selected && !filter.canLaunch(options.edition.rawValue))
-                    if let result {
-                        Text(result.message).font(.callout).foregroundStyle(result.passed ? Color.secondary : Tone.warning.textColor)
+                } footer: {
+                    if !installed.isEmpty { Footer("Video calls may not work in it, because WebRTC is off.") }
+                }
+                if !installed.isEmpty {
+                    Section {
+                        LabeledContent {
+                            Button("Check and Open") {
+                                result = nil
+                                let request = options
+                                Task { result = await monitor.launchTemporaryFirefox(request, protected: selected) }
+                            }
+                            .disabled(selected && !filter.canLaunch(options.edition.rawValue))
+                        } label: {
+                            Text("Quit \(options.edition.title) first")
+                            if let result {
+                                Text(result.message).foregroundStyle(result.passed ? Color.quiet : Tone.warning.textColor)
+                            } else {
+                                Text(!selected ? "Everything is checked once, before it opens. App Protection doesn’t cover it after that."
+                                     : filter.requirePreflight ? "App Protection covers it for as long as it’s open." : "Turn on Only if every check is fine under App Protection.").foregroundStyle(Color.quiet)
+                            }
+                        }
                     }
                 }
             }

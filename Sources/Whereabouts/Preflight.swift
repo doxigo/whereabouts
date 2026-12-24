@@ -30,9 +30,9 @@ struct PreflightReport {
         var results: [PreflightSignal] = []
         if let settingsError { results.append(.init("Settings", .failed, settingsError)) }
         if firewall.degraded || firewall.error != nil || (settings.killSwitch && firewall.needsSetup) {
-            results.append(.init("Firewall", .failed, "Firewall unverified"))
+            results.append(.init("Firewall", .failed, "Not confirmed"))
         } else if firewall.active {
-            results.append(.init("Firewall", .failed, firewall.held ? "Network restricted" : "Internet blocked"))
+            results.append(.init("Firewall", .failed, firewall.held ? "The internet is held" : "The internet is stopped"))
         }
         let location = geo.location
         if !settings.hasLocationRules && settings.sensitiveAppIP.isEmpty {
@@ -128,9 +128,9 @@ extension Monitor {
         if let id {
             guard !testing, !sensitiveApps.busy else { return .refused("App launch is unavailable.") }
             if protected {
-                guard sensitiveApps.canLaunch(id) else { return .refused("Enable app blocking and continuous preflight first.") }
+                guard sensitiveApps.canLaunch(id) else { return .refused("Turn on “Protect these apps” and “Only if every check is fine” first.") }
             } else if firefox == nil || (sensitiveApps.enabled && sensitiveApps.apps.contains(id)) {
-                return .refused("Use protected launch for this app.")
+                return .refused("App Protection covers this app. Open it from there.")
             }
             guard NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else {
                 return .refused("Quit the app first to include all its connections.")

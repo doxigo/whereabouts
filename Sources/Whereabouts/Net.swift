@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import SystemConfiguration
 import os
 
 let log = Logger(subsystem: "com.doxigo.Whereabouts", category: "app")
@@ -203,26 +204,35 @@ func stunAddress(_ host: String, _ port: UInt16, timeout: TimeInterval = 4) asyn
 
 // MARK: - Interfaces
 
-/// Interfaces carrying a non-loopback IPv4 address.
-func ipv4InterfaceNames() -> [String] {
-    var names: [String] = []
-    var head: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&head) == 0 else { return [] }
-    defer { freeifaddrs(head) }
-    var cursor = head
-    while let ifa = cursor {
-        let flags = Int32(ifa.pointee.ifa_flags)
-        if ifa.pointee.ifa_addr?.pointee.sa_family == UInt8(AF_INET), flags & IFF_LOOPBACK == 0 {
-            names.append(String(cString: ifa.pointee.ifa_name))
-        }
-        cursor = ifa.pointee.ifa_next
+/// The interface this Mac's internet traffic leaves by. Sends nothing, like `canRouteIPv6`.
+func outgoingInterface() -> String? {
+    let fd = socket(AF_INET, SOCK_DGRAM, 0)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    var addr = sockaddr_in(), size = socklen_t(MemoryLayout<sockaddr_in>.size)
+    addr.sin_len = UInt8(size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = UInt16(53).bigEndian
+    inet_pton(AF_INET, "8.8.8.8", &addr.sin_addr)
+    // The address the kernel picks to send from is that of the interface.
+    let picked = withUnsafeMutablePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, size) == 0 && getsockname(fd, $0, &size) == 0 }
     }
-    return names
+    var head: UnsafeMutablePointer<ifaddrs>?
+    guard picked, getifaddrs(&head) == 0 else { return nil }
+    defer { freeifaddrs(head) }
+    for ifa in sequence(first: head, next: { $0?.pointee.ifa_next }) {
+        guard let ifa, let its = ifa.pointee.ifa_addr, its.pointee.sa_family == UInt8(AF_INET) else { continue }
+        if its.withMemoryRebound(to: sockaddr_in.self, capacity: 1, { $0.pointee.sin_addr.s_addr }) == addr.sin_addr.s_addr {
+            return String(cString: ifa.pointee.ifa_name)
+        }
+    }
+    return nil
 }
 
 func isTunnelInterface(_ name: String?) -> Bool {
     guard let name = name?.lowercased() else { return false }
-    return ["utun", "ipsec", "ppp", "tun", "tap", "wg"].contains { name.hasPrefix($0) }
+    return name.wholeMatch(of: /(utun|ipsec|ppp|tun|tap)\d+/) != nil
 }
 
 /// The interface `route -n get` says packets leave from. Where an address is configured says nothing about this.
@@ -452,13 +462,54 @@ func ispMatches(_ isp: String?, _ expected: [String]) -> Bool {
 
 // MARK: - VPN name
 
-private let vpnClients: [(prefixes: [String], name: String)] = [
-    (["mullvad"], "Mullvad VPN"), (["tailscale"], "Tailscale"), (["wireguard", "wg-"], "WireGuard"),
-    (["nordvpn"], "NordVPN"), (["expressvpn"], "ExpressVPN"), (["protonvpn"], "Proton VPN"),
-    (["surfshark"], "Surfshark"), (["cloudflarewarp", "warp-svc"], "Cloudflare WARP"),
-    (["windscribe"], "Windscribe"), (["pia-", "private internet access"], "Private Internet Access"),
-    (["openvpn"], "OpenVPN"),
+/// For programs outside an app, by a word in the name of their file.
+private let vpnPrograms = [
+    ("mullvad", "Mullvad VPN"), ("tailscale", "Tailscale"), ("nordvpn", "NordVPN"),
+    ("expressvpn", "ExpressVPN"), ("protonvpn", "Proton VPN"), ("surfshark", "Surfshark"), ("cloudflarewarp", "Cloudflare WARP"),
+    ("windscribe", "Windscribe"), ("privateinternetaccess", "Private Internet Access"), ("wireguard", "WireGuard"), ("openvpn", "OpenVPN"), ("ovpn", "OpenVPN"),
 ]
+
+/// "/Applications/Mullvad VPN.app/Contents/Resources/mullvad-daemon" → "Mullvad VPN".
+func vpnName(ofProgram path: String) -> String? {
+    let parts = path.split(separator: "/")
+    if let app = parts.first(where: { $0.hasSuffix(".app") }) { return String(app.dropLast(4)) }
+    let file = parts.last?.lowercased() ?? ""
+    return vpnPrograms.first { file.contains($0.0) }?.1
+}
+
+/// The program behind a `utun`, from the kernel's list of who opened one: what `netstat -av -f systm` prints.
+/// The list needs no admin rights but isn't documented, and macOS 27 keeps it from some programs, so anything
+/// unexpected in it means nil.
+func tunnelOwner(_ interface: String, in list: [UInt8]) -> pid_t? {
+    guard interface.hasPrefix("utun"), let number = UInt32(interface.dropFirst(4)) else { return nil }
+    func value(_ offset: Int) -> UInt32 { list.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self) } }
+    var at = 0, found = false
+    while at + 8 <= list.count {
+        let size = Int(value(at)), kind = value(at + 4)
+        guard size >= 8, at + size <= list.count else { return nil }
+        // One record says which tunnel it is, the next one who holds it.
+        if kind == 0x80, size >= 128 {
+            found = value(at + 16) == number + 1 && list[(at + 32)..<(at + 128)].prefix { $0 != 0 }.elementsEqual("com.apple.net.utun_control".utf8)
+        } else if kind == 1, size >= 104, found {
+            return pid_t(bitPattern: value(at + 68))
+        }
+        at += (size + 7) & ~7
+    }
+    return nil
+}
+
+/// Where that program is on disk.
+func tunnelProgram(_ interface: String) -> String? {
+    var size = 0
+    guard sysctlbyname("net.systm.kctl.pcblist", nil, &size, nil, 0) == 0 else { return nil }
+    // It can grow in between.
+    var list = [UInt8](repeating: 0, count: size + 8192)
+    size = list.count
+    guard sysctlbyname("net.systm.kctl.pcblist", &list, &size, nil, 0) == 0,
+          let owner = tunnelOwner(interface, in: Array(list.prefix(size))) else { return nil }
+    var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+    return proc_pidpath(owner, &path, UInt32(path.count)) > 0 ? String(cString: path) : nil
+}
 
 func uniqueVPNService(in list: String) -> String? {
     let services = list.split(separator: "\n").compactMap { line -> String? in
@@ -469,20 +520,24 @@ func uniqueVPNService(in list: String) -> String? {
     return services.count == 1 ? services.first : nil
 }
 
-func connectedVPNService() async -> String? {
-    guard let list = try? await run("/usr/sbin/scutil", ["--nc", "list"], timeout: 4) else { return nil }
-    return uniqueVPNService(in: list)
-}
+func vpnServices() async -> String? { try? await run("/usr/sbin/scutil", ["--nc", "list"], timeout: 4) }
 
-// A process name is a display hint only. Automatic rules require the actual service.
-func activeVpnName(checkServices: Bool = true) async -> String? {
-    if checkServices, let service = await connectedVPNService() { return service }
-    guard let tunnel = ipv4InterfaceNames().first(where: isTunnelInterface) else { return nil }
-    if let ps = try? await run("/bin/ps", ["-Ac", "-o", "comm="], timeout: 4) {
-        let processes = ps.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-        for client in vpnClients where processes.contains(where: { p in client.prefixes.contains { p.hasPrefix($0) } }) {
-            return client.name
+/// The VPN this Mac's traffic goes through, for display only: automatic rules require the actual service.
+/// Not one that's only open or connected for something else. One on your router can't be seen from here.
+func activeVpnName(in services: String? = nil) async -> String? {
+    let way = outgoingInterface()
+    var list = services
+    if list == nil { list = await vpnServices() }
+    if let list {
+        // Its tunnel has to be the one in use. macOS can still call a service connected when it has none.
+        let inUse = list.split(separator: "\n").filter { line in
+            guard let id = line.firstMatch(of: /[0-9A-F-]{36}/),
+                  let state = SCDynamicStoreCopyValue(nil, "State:/Network/Service/\(id.0)/IPv4" as CFString) as? [String: Any],
+                  let tunnel = state["InterfaceName"] as? String else { return false }
+            return tunnel == way
         }
+        if let service = uniqueVPNService(in: inUse.joined(separator: "\n")) { return service }
     }
-    return tunnel
+    guard let way, isTunnelInterface(way) else { return nil }
+    return tunnelProgram(way).flatMap(vpnName(ofProgram:)) ?? way
 }

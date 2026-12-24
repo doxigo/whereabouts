@@ -98,6 +98,7 @@ extension Monitor {
     }
 
     func checkAll() async {
+        if Demo.enabled { return geo.checkedAt = Date() }
         let generation = pathChanges
         isCheckingAll = true
         defer { isCheckingAll = false }
@@ -157,6 +158,7 @@ extension Monitor {
         protection.invalidate()
         vpnLookup = nil
         geo = GeoStatus(checkedAt: Date())
+        geoBefore = nil
         // A provider timeout on the previous route must not hold up the new one.
         geoInFlight = false
         geoWaiters.forEach { $0.resume(returning: geo) }
@@ -264,8 +266,8 @@ extension Monitor {
 
         for result in reach {
             guard let prev = previous[result.host]?.status, prev != .checking, prev != result.status else { continue }
-            if result.status == .blocked { notify("Host unreachable", "\(result.host) is now blocked or unreachable.", topic: "reach|\(result.host)") }
-            if result.status == .reachable { notify("Host reachable", "\(result.host) is reachable again.", topic: "reach|\(result.host)") }
+            if result.status == .blocked { notify("\(result.host) didn’t answer", "It may be down, or something on the way blocks it.", topic: "reach|\(result.host)") }
+            if result.status == .reachable { notify("\(result.host) answers again", "Whereabouts could connect to it just now.", topic: "reach|\(result.host)") }
         }
         // A host added while this ran has no result yet: probe again (the task runs after `defer`
         // clears the flag), rather than leave it "checking" until the next interval.

@@ -16,18 +16,16 @@ enum Tone {
     /// (orange is under 2:1 there), so light mode gets darker values that clear 4.5:1.
     var textColor: Color {
         switch self {
-        case .error: Self.text(light: 0xC4001A, dark: 0xFF6961)
-        case .warning: Self.text(light: 0xA84300, dark: 0xFF9F0A)
+        case .error: Color(light: 0xC4001A, dark: 0xFF6961)
+        case .warning: Color(light: 0xA84300, dark: 0xFF9F0A)
         default: color
         }
     }
+}
 
-    private static func text(light: Int, dark: Int) -> Color {
-        func rgb(_ v: Int) -> NSColor {
-            NSColor(srgbRed: CGFloat(v >> 16 & 0xFF) / 255, green: CGFloat(v >> 8 & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: 1)
-        }
-        return Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? rgb(dark) : rgb(light) })
-    }
+extension Color {
+    /// `home` for words and small signs: on dark grey that one is too dark to read.
+    static let homeText = Color(light: 0x5856D6, dark: 0xA5A3FF)
 }
 
 /// Colored dot + label, the status indicator used throughout.
@@ -45,31 +43,7 @@ struct StatusBadge: View {
             Text(text)
         }
         .font(.callout)
-        .foregroundStyle(.secondary)
-    }
-}
-
-/// A tinted notice row for kill-switch states and errors.
-struct Banner<Actions: View>: View {
-    let color: Color
-    let icon: String
-    let text: String
-    @ViewBuilder var actions: Actions
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: icon).foregroundStyle(color)
-            Text(text).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            actions
-        }
-        .listRowBackground(color.opacity(0.12))
-    }
-}
-
-extension Banner where Actions == EmptyView {
-    init(color: Color, icon: String, text: String) {
-        self.init(color: color, icon: icon, text: text) { EmptyView() }
+        .foregroundStyle(Color.quiet)
     }
 }
 
@@ -110,7 +84,7 @@ struct FieldStyle: @preconcurrency TextFieldStyle {
 
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-            let tint = invalid ? Tone.error.color : Color.accentColor
+            let tint = invalid ? Tone.error.color : Color.home
             HStack(spacing: 5) {
                 if let icon { Image(systemName: icon).foregroundStyle(.secondary).accessibilityHidden(true) }
                 field.textFieldStyle(.plain).focused($focused)
@@ -136,43 +110,67 @@ extension TextFieldStyle where Self == FieldStyle {
 struct AddField: View {
     let label: String
     let placeholder: String
+    /// What it says now, for one that changes something instead of adding to a list.
+    var now = ""
+    var note: String?
+    /// What's wrong with it, if anything. Then it stays in the field, and isn't added.
+    var problem: (String) -> String? = { _ in nil }
+    /// Ready to type into as soon as it's there, for one you asked for.
+    var ready = false
     let onAdd: (String) -> Void
-    @State private var text = ""
+    @FocusState private var typing: Bool
+    @State private var typed: String?
+    @State private var wrong: String?
+    private var text: String { typed ?? now }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        LabeledContent {
+            TextField(label, text: Binding(get: { text }, set: { typed = $0 }), prompt: Text(placeholder)).labelsHidden().textFieldStyle(FieldStyle(invalid: wrong != nil)).frame(width: 200).onSubmit(submit)
+                .focused($typing).task { if ready { typing = true } }
+            Button(now.isEmpty ? "Add" : "Change", action: submit).disabled([now, ""].contains(value)).accessibilityLabel(now.isEmpty ? label : "Change \(label)")
+        } label: {
             Text(label)
-            HStack {
-                TextField(label, text: $text, prompt: Text(placeholder))
-                    .labelsHidden()
-                    .textFieldStyle(.field)
-                    .onSubmit(submit)
-                Button("Add", action: submit).disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel("Add \(label.lowercased())")
-            }
+            // Not as wide as it would like to be, or the field would move below it.
+            if let line = wrong ?? note { Text(line).foregroundStyle(wrong == nil ? Color.quiet : Tone.error.textColor).frame(idealWidth: 0, maxWidth: .infinity, alignment: .leading) }
         }
+        .onChange(of: text) { wrong = nil }
     }
 
+    private var value: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private func submit() {
-        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
+        guard !value.isEmpty, value != now else { return }
+        wrong = problem(value)
+        if let wrong { return AccessibilityNotification.Announcement(wrong).post() }
         onAdd(value)
-        text = ""
+        typed = nil
     }
 }
 
-/// Button that opens a searchable list. Typing an item's `detail` exactly (a country code) also finds it.
+/// Button that opens a searchable list. Typing an item's `id` or `detail` exactly, such as a country code, also finds it.
 struct SearchPicker: View {
+    typealias Item = (id: String, label: String, detail: String)
     let title: String
     let prompt: String
-    let items: [(id: String, label: String, detail: String)]
+    let items: [Item]
     let onPick: (String) -> Void
     @State private var shown = false
     @State private var query = ""
 
-    private var results: [(id: String, label: String, detail: String)] {
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        return q.isEmpty ? items : items.filter { $0.label.lowercased().contains(q) || $0.detail.lowercased() == q }
+    private var results: [Item] { Self.matches(query, in: items) }
+
+    /// The best match first, because Return takes that one: "Can" is Canada before American Samoa, "US" isn't Australia.
+    static func matches(_ query: String, in items: [Item]) -> [Item] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return items }
+        let code = ["UK": "GB", "USA": "US", "UAE": "AE"][q.uppercased()] ?? q.uppercased()
+        func rank(_ item: Item) -> Int? {
+            if item.id.uppercased() == code || item.detail.uppercased() == code { return 0 }
+            guard let found = item.label.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
+            return found.lowerBound == item.label.startIndex ? 1 : 2
+        }
+        let ranked = items.map { ($0, rank($0)) }
+        return (0...2).flatMap { place in ranked.filter { $0.1 == place }.map(\.0) }
     }
 
     var body: some View {
@@ -188,7 +186,7 @@ struct SearchPicker: View {
                             HStack {
                                 Text(item.label)
                                 Spacer()
-                                Text(item.detail).foregroundStyle(.tertiary)
+                                Text(item.detail).foregroundStyle(Color.quiet)
                             }
                             .contentShape(Rectangle())
                         }
@@ -197,11 +195,13 @@ struct SearchPicker: View {
                     .overlay {
                         if results.isEmpty {
                             Text(query.isEmpty ? "No items available" : "No matches for this search")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.quiet)
                         }
                     }
                 }
                 .frame(width: 300, height: 340)
+                // Not the look of the button that opened it.
+                .font(.body).foregroundStyle(Color.primary)
             }
     }
 
@@ -219,25 +219,8 @@ struct CountryPicker: View {
 
     var body: some View {
         SearchPicker(title: title, prompt: "Search countries",
-                     items: Countries.all.filter { !exclude.contains($0.code) }.map { ($0.code, "\(Countries.flag($0.code)) \($0.name)", $0.code) },
+                     items: Countries.all.filter { !exclude.contains($0.code) }.map { ($0.code, $0.name, "") },
                      onPick: onPick)
-    }
-}
-
-struct RuleLocations: View {
-    let rule: SiteRule
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(rule.locations, id: \.key) { location in
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(Countries.flag(location.countryCode)).accessibilityHidden(true)
-                    Text(location.label).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(rule.requirement)
     }
 }
 
@@ -246,6 +229,6 @@ struct Footer: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
-        Text(text).foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+        Text(text).foregroundStyle(Color.quiet).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
     }
 }

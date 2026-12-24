@@ -10,18 +10,22 @@ import UserNotifications
 @MainActor @Observable
 final class Monitor {
     private(set) var settings: AppSettings
-    var geo = GeoStatus() {
-        didSet {
-            if oldValue.location != geo.location { showPublicIP = false }
-        }
-    }
-    var showPublicIP = false
+    var geo = GeoStatus()
+    /// What's open in the main window. Here, so the menu can open it too.
+    var openFold: MainWindow.Fold?
+    var setup: FirstSetup?
+    /// macOS shows none of this app's notifications.
+    var muted = false
+    var settingsPage = SettingsPage.rule
+    /// The website that `SettingsPage.website` is about.
+    var settingsSite = ""
     var reach: [ReachResult] = []
     var site = SiteWatchStatus()
     /// The last site read from a browser tab. `site.host` clears once Settings is in front; this is what Settings offers.
     var lastSiteHost: String?
     var leak = LeakStatus()
     var kill = KillSwitchStatus()
+    var vpn = UsualVPN()
     let sensitiveApps = SensitiveApps()
     var firefoxSessions: [pid_t: FirefoxSession] = [:]
     var firefoxCleanupError: String?
@@ -33,9 +37,27 @@ final class Monitor {
     var settingsError: String? { storageError ?? timelineError ?? sharingError ?? alibiError }
     var leakCheckedAt: ContinuousClock.Instant?
     var automaticProfileID: UUID?
-    var effectiveSettings: AppSettings {
+    /// What the last check found when you changed your rules, until it's checked anew. You're still in the same place.
+    @ObservationIgnored var geoBefore: GeoStatus?
+    /// What's known about where you are, by your rules as they are now.
+    var known: GeoStatus {
+        guard geo.location == nil, var last = geoBefore, let place = last.location else { return geo }
+        let verdict = evaluateLocation(place, effective(settings, at: last))
+        (last.kind, last.message) = (verdict.kind, verdict.message)
+        return last
+    }
+    var knownPlace: Location? { known.location }
+    /// To say where you appear now. nil if that isn't sure, or if no website can see you.
+    var appearsIn: String? { kill.active || known.confirmed == false ? nil : knownPlace?.cityPlace }
+    /// A change that would stop your internet right away, until you've said whether you want that.
+    var asking: (why: String, change: @MainActor () -> Void)?
+    var effectiveSettings: AppSettings { effective(settings) }
+    /// With the connection profile that counts. One that picks itself goes by the last check, or by a place.
+    func effective(_ settings: AppSettings, at place: GeoStatus? = nil) -> AppSettings {
         var result = settings
-        if result.automaticProfiles { result.activeProfileID = automaticProfileID }
+        if result.automaticProfiles {
+            result.activeProfileID = if let place { matchingProfile(result.connectionProfiles, ip: place.location?.ip, vpn: place.vpnService)?.id } else { automaticProfileID }
+        }
         return result
     }
     var history: [HistoryEntry]
@@ -92,6 +114,8 @@ final class Monitor {
     @ObservationIgnored var killActivation = 0
     @ObservationIgnored var triggerStates: [String: TriggerState] = [:]
     @ObservationIgnored var siteAlertKey: String?
+    /// A message about this slip or website already said that the internet may not be stopped.
+    @ObservationIgnored var toldUnsure = false
     @ObservationIgnored var leakAlertKey: String?
     @ObservationIgnored var warningAlertKinds: Set<ConsistencyKind> = []
     @ObservationIgnored var prevKind: GeoKind?
@@ -101,8 +125,9 @@ final class Monitor {
     @ObservationIgnored var unknownStreak = 0
     @ObservationIgnored var protection = ProtectionState()
     /// The browser whose tab couldn't be read, and that result, so the site watch doesn't ask again right away.
-    @ObservationIgnored var unreadableTab: (pid: pid_t, at: Date, status: SiteWatchStatus)?
-    @ObservationIgnored var vpnLookup: (interfaces: [String], name: String?)?
+    /// It stays until that tab can be read: Settings says what's wrong, and by then the browser isn't in front.
+    var unreadableTab: (pid: pid_t, at: Date, status: SiteWatchStatus)?
+    @ObservationIgnored var vpnLookup: (interface: String?, name: String?)?
     @ObservationIgnored var leakWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored var leakSchedule: Task<Void, Never>?
     @ObservationIgnored var reachQueued = false
@@ -137,6 +162,11 @@ final class Monitor {
     @ObservationIgnored var strictSleepFirewall: ([String]) throws -> Void = { addresses in
         _ = try runSync("/usr/bin/sudo", ["-n", KillSwitch.helperPath, "verify"] + addresses, timeout: 5)
     }
+    /// Runs a script as root, after macOS asked for your password.
+    @ObservationIgnored var asRoot: (_ script: String, _ prompt: String) async throws -> Void = { try await Privileged.run($0, prompt: $1) }
+    /// macOS's list of VPNs, and starting one.
+    @ObservationIgnored var vpnControl: ([String]) async throws -> String = { try await run("/usr/sbin/scutil", ["--nc"] + $0, timeout: 5) }
+    @ObservationIgnored var vpnServer: (String) async -> [String] = { await KillSwitch.serverAddresses($0) }
     @ObservationIgnored var verificationTask: Task<Void, Never>?
     @ObservationIgnored var verificationGeneration: Int?
     @ObservationIgnored lazy var verificationAddresses: @MainActor (Bool) async -> [String] = { [weak self] bootstrap in
@@ -166,6 +196,7 @@ final class Monitor {
         settingsNeedRecovery = config?.needsRecovery ?? false
         alibiWish = local && !self.settings.privacyMode ? AlibiHost.readWish() : nil
         if local {
+            vpn.name = UserDefaults.standard.string(forKey: UsualVPN.key)
             loadOriginals()
             if self.settings.matchingSystemSettings && !settingsNeedRecovery && storageError == nil {
                 _ = captureOriginals()
@@ -182,8 +213,11 @@ final class Monitor {
             verificationAddresses = { _ in [] }
             firewall = { _ in throw URLError(.unsupportedURL) }
             holdFirewall = { _ in throw URLError(.unsupportedURL) }
+            vpnControl = { _ in throw URLError(.unsupportedURL) }
+            vpnServer = { _ in [] }
             verificationFirewall = { _ in throw URLError(.unsupportedURL) }
             strictSleepFirewall = { _ in throw URLError(.unsupportedURL) }
+            asRoot = { _, _ in throw CocoaError(.userCancelled) }
         }
         // Restore the last outcome so a relaunch doesn't look like a country change.
         if let last = self.history.first {
@@ -200,7 +234,10 @@ final class Monitor {
         pruneActivity()
         configureSharing()
         if !settingsNeedRecovery { syncLoginItem() }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        rememberFirstStart()
+        if needsSetup { setup = FirstSetup() }
+        // The setup asks once you've said you want to be told.
+        if setup == nil { Task { await mayNotify() } }
         Task {
             await refreshKillSwitchState()
             recordProtection("Connection", "Monitoring started.")
@@ -238,7 +275,7 @@ final class Monitor {
         // A new frontmost app gets its tab read now, not at the next poll.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.unreadableTab = nil
+                self?.unreadableTab?.at = .distantPast
                 self?.configureSiteWatch()
             }
         }
@@ -250,16 +287,21 @@ final class Monitor {
         Binding(get: { self.settings[keyPath: path] }, set: { value in self.update { $0[keyPath: path] = value } })
     }
 
-    func update(_ change: (inout AppSettings) -> Void) {
+    /// Asks first if this would stop your internet, unless it's `anyway`.
+    func update(anyway: Bool = false, _ change: @escaping (inout AppSettings) -> Void) {
         guard !settingsNeedRecovery else { return }
         let old = settings
         var next = settings
         change(&next)
         next.normalize()
         guard next != old else { return }
+        if !anyway, let why = stopsInternet(next) {
+            asking = (why, { [weak self] in self?.update(anyway: true, change) })
+            return
+        }
         settings = next
         if old.strictProtection != next.strictProtection { preparedHoldAddresses = [] }
-        if Demo.enabled { return }
+        if Demo.enabled { return Demo.judge(self) }
         let rulesChanged = old.ruleMode != next.ruleMode || old.countries != next.countries
             || old.ispMode != next.ispMode || old.expectedIsps != next.expectedIsps || old.confirmViolations != next.confirmViolations
             || old.connectionProfilesEnabled != next.connectionProfilesEnabled || old.activeProfile != next.activeProfile
@@ -271,8 +313,12 @@ final class Monitor {
             leak = LeakStatus()
             if leakInFlight { leakRecheckQueued = true }
         }
-        if old.protectionTimeline != next.protectionTimeline { recordProtection("Recording", "Protection timeline enabled.") }
-        if rulesChanged { markChecking("Location rules changed.") }
+        if old.protectionTimeline != next.protectionTimeline { recordProtection("Recording", "Event log turned on.") }
+        let last = known
+        if rulesChanged {
+            markChecking("Location rules changed.")
+            geoBefore = last
+        }
         if old.sensitiveAppIP != next.sensitiveAppIP || old.intervalMs != next.intervalMs {
             sensitiveApps.approval(nil, interval: next.intervalMs)
             if !testing, sensitiveApps.enabled, old.intervalMs == next.intervalMs { Task { await checkGeo() } }
@@ -295,8 +341,13 @@ final class Monitor {
         let interval = old.intervalMs != next.intervalMs
         if old.launchAtLogin != next.launchAtLogin { syncLoginItem() }
         if interval { startChecks() }
-        if !interval && rulesChanged {
-            Task { await checkGeo() }
+        let sitesChanged = old.browserWatch != next.browserWatch || old.siteRules != next.siteRules
+        if !interval, rulesChanged || (sitesChanged && (kill.active || killInFlight)) {
+            Task {
+                await endStop()
+                await reconcileProtection() // strict mode holds it until the check is done
+                await checkGeo()
+            }
         }
         if old.domains != next.domains {
             // Show the edit now: a probe still in flight holds the old list for up to 8 s,
@@ -305,7 +356,7 @@ final class Monitor {
             reach = hosts.map { host in reach.first { $0.host == host } ?? ReachResult(host: host) }
             if !interval { Task { await checkReach() } }
         }
-        if old.browserWatch != next.browserWatch || old.siteRules != next.siteRules {
+        if sitesChanged {
             site = SiteWatchStatus()
             if !next.browserWatch || next.siteRules.isEmpty { reportTriggerState("site", .clear); siteAlertKey = nil }
             configureSiteWatch()
@@ -450,12 +501,35 @@ final class Monitor {
 
     /// A new alert on the same `topic` (the title by default) replaces the old one in Notification Center.
     func notify(_ title: String, _ body: String, sound: Bool = false, topic: String? = nil) {
-        if testing || Demo.enabled || pausedUntil != nil { return }
+        if Demo.enabled || pausedUntil != nil { return }
+        if body == Self.unsureStop { toldUnsure = true }
+        // The checks read here what would be sent.
+        if testing { return NotificationCenter.default.post(name: .init("notify"), object: self, userInfo: ["words": [title, body, topic ?? title], "sound": sound]) }
         if sound && settings.alerts.sound { NSSound.beep() }
-        guard settings.alerts.notifications else { return }
+        if settings.alerts.notifications { post(title, body, topic: topic ?? title) }
+    }
+
+    func post(_ title: String, _ body: String, topic: String) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: topic ?? title, content: content, trigger: nil))
+        let request = UNNotificationRequest(identifier: topic, content: content, trigger: nil)
+        let asked = Date.now
+        // Before macOS has your answer, it would drop it. Long after, it would be old news.
+        Task { if await mayNotify(), Date.now.timeIntervalSince(asked) < 60 { try? await UNUserNotificationCenter.current().add(request) } }
+    }
+
+    /// macOS asks you the first time. After that it only repeats your answer.
+    @discardableResult func mayNotify() async -> Bool {
+        let allowed = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+        await checkMuted()
+        return allowed
+    }
+
+    /// You can change your answer in System Settings at any time. Without one, macOS shows nothing either.
+    func checkMuted() async {
+        muted = await withCheckedContinuation { done in
+            UNUserNotificationCenter.current().getNotificationSettings { done.resume(returning: [.denied, .notDetermined].contains($0.authorizationStatus)) }
+        }
     }
 }

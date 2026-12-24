@@ -146,7 +146,7 @@ extension Monitor {
             timeZoneError = nil
             if !testing { AlibiHost.publishSystem(nil) }
         } else { regionError = nil }
-        update {
+        update { [originals] in
             if isZone {
                 $0.matchTimeZone = enabled
                 if enabled && $0.homeTimeZone == nil { $0.homeTimeZone = originals.zone }

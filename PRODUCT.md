@@ -22,14 +22,14 @@ It doesn't ask whether the VPN is connected; it asks where you appear to be and 
 
 ## Operating Context
 
-- Lives in the menu bar (`LSUIElement`). While Settings is open, Whereabouts also appears in the Dock and Command-Tab. The app icon is seen in Finder and /Applications, Spotlight, System Settings (Login Items, Automation, Notifications), the About/Settings windows, and on every notification banner, which is the moment something has gone wrong.
+- Lives in the menu bar (`LSUIElement`). While Settings is open, Whereabouts also appears in the Dock and Command-Tab. The app icon is seen in Finder and /Applications, Spotlight, System Settings (Login Items, Automation, Notifications), the About part of Settings, and on every notification banner, which is the moment something has gone wrong.
 - The menu-bar item is a status glyph plus a place label. Glyph states today (SF Symbols): safe, violation, leak (orange), kill switch engaged, unknown, offline, checking. Template (monochrome) by default; colored when the "menu bar color" alert is on.
-- Lookups use HTTPS IP echoes and ipwho.is/ipapi.co metadata. VPN names come from macOS; unavailable provider flags remain unknown.
+- Lookups use HTTPS IP echoes and ipwho.is/ipapi.co metadata. VPN names come from macOS or from the app that made the tunnel in use, never from which VPN apps are running; unavailable provider flags remain unknown.
 
 ## Capabilities and Constraints
 
 - Country allow/block rules, per-site location rules (browser tab watch via Apple Events), ISP allowlist and change alerts, violation confirmation, IPv6, UDP and DNS leak checks, kill switch with pause and re-arm, history.
-- Built with SwiftPM and Command Line Tools only (no Xcode): no asset catalogs, no `actool`, no Icon Composer `.icon` compile. The app icon ships as `Resources/AppIcon.icns` built with `iconutil`; `build.sh` copies only the binary, Info.plist and the icns.
+- Built with SwiftPM and Command Line Tools only (no Xcode): no asset catalogs, no `actool`, no Icon Composer `.icon` compile. The app icon ships as `Resources/AppIcon.icns` built with `iconutil`; `build.sh` copies only the binary, Info.plist, the icns and `Countries.json` (the main window's map).
 - Bundle id `com.doxigo.Whereabouts`; successor to the user's earlier Glaze app GeoMeister, with settings/history import.
 
 ## Brand Commitments

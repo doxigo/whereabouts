@@ -57,15 +57,6 @@ import Foundation
     monitor.lookup = { (broken, .ipWho) }
     let unknown = await monitor.checkGeo()
     check(unknown.kind == .unknown && unknown.location == nil && monitor.sensitiveApps.checkedAt == nil, "invalid location has no usable evidence")
-    monitor.geo = GeoStatus(kind: .safe, location: vienna)
-    monitor.showPublicIP = true
-    monitor.geo.checkedAt = .now
-    check(monitor.showPublicIP, "unchanged exit stays revealed until hidden")
-    monitor.geo = GeoStatus(kind: .safe, location: tokyo)
-    check(!monitor.showPublicIP, "a new exit hides the address")
-    monitor.showPublicIP = true
-    monitor.markChecking()
-    check(!monitor.showPublicIP, "a route change immediately hides the address")
 
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }

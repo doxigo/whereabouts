@@ -7,10 +7,9 @@ import SystemConfiguration
 
 enum ConsistencyKind: String, CaseIterable { case timeZone, automaticZone, region, computerName }
 
+/// Which one, only. `Monitor.clues` has the words, for the window and the notification.
 struct ConsistencyWarning: Equatable {
     var kind: ConsistencyKind
-    var title: String
-    var detail: String
 }
 
 /// What the Mac says about itself, next to the connection.
@@ -38,33 +37,22 @@ func consistencyWarnings(location: Location?, onVpn: Bool, mac: MacFacts, settin
         if let country = place.country, let code = loc.countryCode { elsewhere = country.uppercased() != code.uppercased() }
         else if let exit = loc.timeZone { elsewhere = !sameTimeZone(exit, zone) }
         else { elsewhere = false }
-        if elsewhere {
-            let named = place.country.map { " in \(Countries.name($0) ?? $0)" } ?? ""
-            warnings.append(ConsistencyWarning(kind: .timeZone, title: "Alibi's location differs from your connection",
-                                               detail: "Your Mac is on \(zoneName(mac.timeZone)) for Alibi's location\(named), your connection is in \(loc.place).\nChoose Match my IP address in Alibi, a place in your connection's country, or turn off Follow Alibi's location in Settings › Time Zone."))
-        }
+        if elsewhere { warnings.append(ConsistencyWarning(kind: .timeZone)) }
     }
     if s.warnTimeZone, onVpn, !matchHandles, let loc = location, let exit = loc.timeZone, !sameTimeZone(exit, mac.timeZone) {
-        let fix = mac.automaticZone ? "Turn off automatic time zone, then use Match time zone in Settings › Time Zone."
-            : s.matchTimeZone ? "Match time zone couldn't change it. See Settings › Time Zone."
-            : "Turn on Match time zone in Settings › Time Zone."
-        warnings.append(ConsistencyWarning(kind: .timeZone, title: "Time zone doesn't match your connection",
-                                           detail: "Your Mac is on \(zoneName(mac.timeZone)), your connection is in \(zoneName(exit)).\n\(fix)"))
+        warnings.append(ConsistencyWarning(kind: .timeZone))
     }
     // Harmless without a VPN; with one, macOS keeps putting the real zone back.
     if s.warnAutomaticZone, mac.automaticZone, onVpn || s.matchTimeZone {
-        warnings.append(ConsistencyWarning(kind: .automaticZone, title: "Automatic time zone is on",
-                                           detail: "macOS sets the zone from your real location, undoing any match, and Match time zone stays unavailable.\nTurn it off in System Settings › General › Date & Time."))
+        warnings.append(ConsistencyWarning(kind: .automaticZone))
     }
     if s.warnRegion, onVpn, !s.matchRegion || regionFailing, let code = location?.countryCode, let region = mac.region, region.uppercased() != code.uppercased() {
-        warnings.append(ConsistencyWarning(kind: .region, title: "Mac region differs from your connection",
-                                           detail: "Region is \(Countries.name(region) ?? region), your connection is in \(location?.place ?? code). Review region matching in Settings > Time Zone."))
+        warnings.append(ConsistencyWarning(kind: .region))
     }
     // Not about the connection: the router and the devices on any network see it, VPN or not.
     let names = [mac.computerName.name, mac.computerName.host].compactMap { $0 }
     if s.warnComputerName, names.contains(where: { ComputerName.mentions($0, mac.ownerWords) }) {
-        warnings.append(ConsistencyWarning(kind: .computerName, title: "Computer name includes your name",
-                                           detail: "Networks you join, and the devices on them, see this Mac as “\(names[0])”.\nRename it in Settings › Protection."))
+        warnings.append(ConsistencyWarning(kind: .computerName))
     }
     return warnings
 }
@@ -74,24 +62,9 @@ func zoneName(_ zone: String) -> String { zone.replacingOccurrences(of: "_", wit
 /// The warnings worth a notification: ones that weren't showing last time.
 /// A failed lookup says nothing about the connection, so it forgets nothing —
 /// otherwise every blip would re-notify.
-func newWarnings(_ current: [ConsistencyWarning], announced: inout Set<ConsistencyKind>, connectionKnown: Bool) -> [ConsistencyWarning] {
-    if connectionKnown { announced.formIntersection(current.map(\.kind)) }
+func newWarnings(_ current: [ConsistencyWarning], announced: inout Set<ConsistencyKind>) -> [ConsistencyWarning] {
+    announced.formIntersection(current.map(\.kind))
     return current.filter { announced.insert($0.kind).inserted }
-}
-
-extension ConsistencyKind {
-    var symbol: String { self == .region ? "info.circle" : "exclamationmark.triangle" }
-    /// Where the fix lives: a Whereabouts Settings tab or a System Settings pane.
-    var settingsTab: String? {
-        switch self {
-        case .automaticZone: nil
-        case .computerName: "Protection"
-        default: "Time Zone"
-        }
-    }
-    var systemPane: URL? {
-        self == .automaticZone ? URL(string: "x-apple.systempreferences:com.apple.Date-Time-Settings.extension") : nil
-    }
 }
 
 extension Monitor {
@@ -106,13 +79,20 @@ extension Monitor {
                                    regionFailing: blocked || regionError != nil)
     }
 
-    /// Notifies once when a warning appears; the menu lists it for as long as it lasts.
+    /// Notifies once when a warning appears; the main window shows it for as long as it lasts.
     func announceWarnings() {
+        // In the wrong place, that's the news. Whatever still doesn't match once you're back comes up then.
+        // The same goes for what can't be told yet: before the first check, or during a pause.
+        guard geo.kind != .violation, geo.location != nil, pausedUntil == nil else { return }
         // The computer name doesn't come and go, so a notification would only repeat at every launch.
-        for w in newWarnings(consistency, announced: &warningAlertKinds, connectionKnown: geo.location != nil) where w.kind != .computerName {
-            log.info("Consistency warning: \(w.title)")
-            notify(w.title, w.detail)
-        }
+        let new = newWarnings(consistency, announced: &warningAlertKinds).map(\.kind).filter { $0 != .computerName }
+        guard !new.isEmpty else { return }
+        log.info("Consistency warning: \(new.map(\.rawValue).joined(separator: ", "))")
+        // Both warnings about the clock are one row in the window, and one message here.
+        let ids: [Clue.ID] = (new == [.region] ? [] : [.clock]) + (new.contains(.region) ? [.region] : [])
+        var words = giveawayWords(ids)
+        if ids == [.clock], !consistency.contains(where: { $0.kind == .timeZone }) { words.title = "Your clock could give you away" }
+        notify(words.title, words.body)
     }
 }
 

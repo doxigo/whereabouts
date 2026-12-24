@@ -180,6 +180,7 @@ extension Monitor {
             }
         }
         if zone != nil || region != nil { matchingVerificationError = nil }
+        var newZone: String?
         if let zone {
             var failed = false
             if changeZone {
@@ -204,19 +205,24 @@ extension Monitor {
             } else {
                 timeZoneError = nil
                 if !testing { AlibiHost.publishSystem(systemTimeZone) }
-                if changeZone {
-                    notify("Time zone changed", zone == home ? "Mac time zone set back to your home zone, \(zone)."
-                        : zone == wish?.zone ? "Mac time zone set to \(zone), Alibi's location."
-                        : "Mac time zone set to \(zone) to match your connection.")
-                }
+                if changeZone { newZone = zone }
             }
         } else if !testing { AlibiHost.publishSystem(nil) }
 
-        guard current(), let region, changeCountry, changeRegion(to: region) else { return }
-        let name = Countries.name(region) ?? region
-        notify("Region changed", region == homeRegion ? "Mac region set back to your home region, \(name)."
-            : region == wish?.country ? "Mac region set to \(name), Alibi's location."
-            : "Mac region set to \(name) to match your connection.")
+        var newRegion: String?
+        if let region, current(), changeCountry, changeRegion(to: region) { newRegion = region }
+        guard newZone != nil || newRegion != nil else { return }
+        let words = matchWords(zone: newZone, region: newRegion, home: newZone.map { $0 == home } ?? (newRegion == homeRegion),
+                               alibi: newZone.map { $0 == wish?.zone } ?? (newRegion == wish?.country))
+        notify(words.title, words.body, topic: newZone == nil ? "region" : "clock")
+    }
+
+    /// What the app just changed on this Mac, and why. The clock and the region mostly change together: that's one message.
+    func matchWords(zone: String?, region: String?, home: Bool, alibi: Bool) -> (title: String, body: String) {
+        let why = "Whereabouts set it \(home ? "back to what you have at home" : alibi ? "to match your place in Alibi" : "to match where you appear")."
+        let setting = region.map { "Your region setting is now \(Countries.name($0) ?? $0)" }
+        guard let zone else { return (setting ?? "", why) }
+        return ("Your clock now shows \(zoneCity(zone)) time", ([why] + [setting.map { $0 + "." }].compactMap { $0 }).joined(separator: " "))
     }
 
     private func undoStaleChange(_ previous: String) async {
@@ -309,8 +315,10 @@ extension Monitor {
 /// Opens the app at `url` in place of `gone`, the copy that just quit. LaunchServices hears of an exit a
 /// moment after the process ends, and an open before then goes to the copy that quit: it fails with
 /// procNotFound, or hands that copy back. Dato quits fast enough to lose that race every time, and was
-/// left closed. So it tries again, for up to 10 seconds, until a new copy runs.
+/// left closed. So it tries again, for up to 10 seconds, until a new copy runs. Without a word from macOS, which
+/// would otherwise say that the app "is not open anymore" for every try: ten times over after a restart.
 func open(_ url: URL, _ config: NSWorkspace.OpenConfiguration, replacing gone: pid_t) async throws -> NSRunningApplication {
+    config.promptsUserIfNeeded = false
     for attempt in 1...40 {
         do {
             let app = try await NSWorkspace.shared.openApplication(at: url, configuration: config)

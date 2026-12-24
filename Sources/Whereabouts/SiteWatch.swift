@@ -153,13 +153,34 @@ extension Monitor {
             next = SiteWatchStatus(state: .disabled, message: "Browser monitoring is off.")
             siteAlertKey = nil
         } else if settings.siteRules.isEmpty {
-            next = SiteWatchStatus(state: .idle, message: "No site rules yet — add one in Settings.")
+            next = SiteWatchStatus(state: .idle, message: "No website has a rule yet. Add one in Settings.")
             siteAlertKey = nil
         } else {
             next = await evaluateActiveTab()
         }
         guard !Task.isCancelled, generation == pathChanges, rules == settings.siteRules, watching == settings.browserWatch else { return }
+        await judgeSite(next)
+    }
 
+    /// If a website would see you in the right place now. nil while nobody can tell, and while something else is wrong:
+    /// "right" would sound like an all-clear.
+    func isRightPlace(for rule: SiteRule) -> Bool? {
+        guard !kill.active, known.confirmed != false, let place = known.location, canEvaluateSite(place, rule: rule) else { return nil }
+        let right = locationSatisfies(place, rule)
+        return right && (known.kind != .safe || leaking) ? nil : right
+    }
+
+    /// Saves a website's rule in the place of the one for `domain`. The first website also turns on watching, or its
+    /// rule would do nothing.
+    func save(_ rule: SiteRule, for domain: String) {
+        update { s in
+            if s.siteRules.isEmpty { s.browserWatch = true }
+            if let i = s.siteRules.firstIndex(where: { $0.domain == domain }) { s.siteRules[i] = rule } else { s.siteRules.append(rule) }
+        }
+    }
+
+    /// Tells once about a site that sees the wrong place, and stops the internet if its rule asks for that.
+    func judgeSite(_ next: SiteWatchStatus) async {
         // A tab we can't read is "unknown", not a recovery.
         let trigger: TriggerState = switch next.state {
         case .mismatch: .violating
@@ -171,14 +192,40 @@ extension Monitor {
             site = next
             if next.rule != nil { recordProtection("Site rule", next.message) }
         }
+        var tell = false
         if next.state == .mismatch {
-            let key = "\(next.rule?.domain ?? "")|\(next.message)"
-            if key != siteAlertKey {
-                siteAlertKey = key
-                notify("Wrong location for this site", next.message, sound: true)
-            }
+            let key = siteKey(next.host, next.rule, geo.location)
+            // With the internet stopped already, no site sees anything.
+            tell = key != siteAlertKey && !(kill.active && !kill.held)
+            if tell { siteAlertKey = key; toldUnsure = false }
         } else if next.state == .match || next.state == .disabled { siteAlertKey = nil }
-        await reconcileProtection()
+        await reconcileProtection { [self] in
+            guard tell, !toldUnsure else { return }
+            let words = siteWords(next)
+            notify(words.title, words.body, sound: true, topic: "site")
+        }
+    }
+
+    private func siteKey(_ host: String?, _ rule: SiteRule?, _ loc: Location?) -> String {
+        [rule?.domain, host, rule?.requirement, loc?.cityPlace].map { $0 ?? "" }.joined(separator: "|")
+    }
+
+    /// The tab in front sees a slip too. That's the same news, so it gets no message of its own, unless it's
+    /// that site's rule that stops the internet.
+    func countFrontTabAsTold(_ loc: Location?) {
+        guard siteTask != nil, let host = lastSiteHost, let rule = matchRule(host, settings.siteRules),
+              !(rule.killSwitch && settings.killSwitch) else { return }
+        siteAlertKey = siteKey(host, rule, loc)
+    }
+
+    /// What a notification says about a site that sees the wrong place, going by what became of the internet since.
+    func siteWords(_ next: SiteWatchStatus) -> (title: String, body: String) {
+        let host = next.host ?? "A website"
+        if next.rule?.killSwitch == true, stopIsUnsure(geo) { return ("\(host) sees the wrong place", Self.unsureStop) }
+        if kill.active, !kill.held { let now = answer(); return (now.title, now.detail) }
+        guard let loc = geo.location else { return ("\(host) may see the wrong place", "Open Whereabouts to see where you appear now.") }
+        return ("\(host) sees the wrong place", "It should see you in \(next.rule?.requirement ?? "another place"), but you appear to be in "
+                + "\(loc.city ?? loc.countryCode.map(Countries.phrase) ?? loc.place).")
     }
 
     private func evaluateActiveTab() async -> SiteWatchStatus {
@@ -187,7 +234,7 @@ extension Monitor {
             return SiteWatchStatus(state: .idle, message: "No supported browser is active.")
         }
         // A tab that can't be read stays that way until something changes: ask every 30 s, not every 5.
-        // Switching apps clears this, so coming back from System Settings asks at once.
+        // Switching apps ends the wait, so coming back from System Settings asks at once.
         if let last = unreadableTab, last.pid == app.processIdentifier, Date().timeIntervalSince(last.at) < 30 { return last.status }
         func unreadable(_ status: SiteWatchStatus) -> SiteWatchStatus {
             unreadableTab = (app.processIdentifier, Date(), status)
@@ -243,6 +290,8 @@ extension Monitor {
             return SiteWatchStatus(state: .idle, message: "The active application changed during the check.")
         }
 
+        if unreadableTab?.pid == app.processIdentifier { unreadableTab = nil }
+
         // Only a web page has a site: chrome://newtab or a file's path would read as the hosts "newtab" and "users".
         guard url.hasPrefix("http://") || url.hasPrefix("https://"), let host = normalizeDomain(url) else {
             return kind == .firefox
@@ -261,10 +310,10 @@ extension Monitor {
 
         guard !locationSatisfies(loc, rule) else {
             siteAlertKey = nil
-            return SiteWatchStatus(state: .match, browser: name, host: host, rule: rule, message: "\(host): you're in \(loc.cityPlace), as required.")
+            return SiteWatchStatus(state: .match, browser: name, host: host, rule: rule, message: "\(host) sees you in \(loc.cityPlace), as it should.")
         }
         let status = SiteWatchStatus(state: .mismatch, browser: name, host: host, rule: rule,
-                                     message: "\(host) should be accessed from \(rule.requirement), but your IP is in \(loc.cityPlace).")
+                                     message: "\(host) should see you in \(rule.requirement), but it sees you in \(loc.cityPlace).")
         return status
     }
 }

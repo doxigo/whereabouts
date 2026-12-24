@@ -154,14 +154,14 @@ func assessDns(_ blocks: [ResolverBlock], baseline: Location?, vpnLikely: Bool,
         return paths
     }
 
-    var unverified: [(reason: String, message: String)] = []
-    var evidence: [String] = []
+    var unverified: [(reason: String, server: String, finding: String)] = []
+    var evidence: [(server: String, finding: String)] = []
     for i in resolvers.indices {
         let address = resolvers[i].address
         let path = paths[address]
         if !isTunnelInterface(resolvers[i].iface), let iface = path?.iface { resolvers[i].iface = iface }
         if let iface = resolvers[i].iface, isTunnelInterface(iface) {
-            evidence.append("\(address) uses the VPN tunnel (\(iface)).")
+            evidence.append((address, "go through the VPN tunnel (\(iface))."))
             continue
         }
         guard let baseline, let exit = baseline.ip else {
@@ -169,8 +169,8 @@ func assessDns(_ blocks: [ResolverBlock], baseline: Location?, vpnLikely: Bool,
         }
         let egress = path?.egress
         if let egress, egress.matches(exit) {
-            evidence.append(egress.prefix == nil ? "\(address) sees the same public IP as your IPv4 connection."
-                            : "\(address) reports a client subnet that includes your public IPv4 address.")
+            evidence.append((address, egress.prefix == nil ? "leave from the same public IP as your IPv4 connection."
+                             : "leave from a subnet that includes your public IPv4 address."))
             continue
         }
 
@@ -180,12 +180,12 @@ func assessDns(_ blocks: [ResolverBlock], baseline: Location?, vpnLikely: Bool,
         if !reportsClient, let egress {
             upstream = await locate(egress.address)
             if vpnLikely, let upstream, sameNetwork(upstream, baseline) {
-                evidence.append("\(address) forwards queries through the same provider as your IPv4 exit.")
+                evidence.append((address, "are forwarded through the same provider as your IPv4 exit."))
                 continue
             }
         }
         if isLoopbackAddress(address) {
-            unverified.append(("Local DNS proxy", "A DNS proxy on this Mac (\(address)) did not confirm where it forwards queries."))
+            unverified.append(("Local DNS proxy", address, "go to a DNS proxy on this Mac, which didn’t confirm where it forwards them."))
             continue
         }
         if vpnLikely, resolvers[i].isPrivate, let iface = path?.iface {
@@ -202,21 +202,30 @@ func assessDns(_ blocks: [ResolverBlock], baseline: Location?, vpnLikely: Bool,
             }
         }
         if egress == nil {
-            unverified.append(("No DNS evidence", "\(address) returned no usable address for the DNS check."))
+            unverified.append(("No DNS evidence", address, "got no usable address back, so it isn’t clear where they leave."))
         } else if reportsClient {
-            unverified.insert(("Different DNS exit", "The client address or subnet reported by \(address) differs from your IPv4 exit."), at: 0)
+            unverified.insert((DnsCheck.differentExit, address, "leave from another address or subnet than your IPv4 connection."), at: 0)
         } else if let upstream, let asn = upstream.asn {
             let provider = [upstream.isp, "AS\(asn)", upstream.country].compactMap { $0 }.joined(separator: ", ")
-            unverified.append(("Unverified (AS\(asn))", "\(address) reported an upstream resolver on \(provider) but no client IP or subnet."))
+            unverified.append(("Unverified (AS\(asn))", address, "are passed on by \(provider), which reported no client IP or subnet."))
         } else {
-            unverified.append(("No client IP", "\(address) reported its upstream resolver but did not identify your connection."))
+            unverified.append(("No client IP", address, "are passed on by a server that didn’t say where they came from."))
         }
     }
     if let first = unverified.first {
         return DnsCheck(state: .inconclusive, resolvers: resolvers,
-                        message: unverified.map(\.message).joined(separator: " "), reason: first.reason)
+                        message: dnsFindings(unverified.map { ($0.server, $0.finding) }), reason: first.reason)
     }
-    return DnsCheck(state: .ok, resolvers: resolvers, message: evidence.joined(separator: " "))
+    return DnsCheck(state: .ok, resolvers: resolvers, message: dnsFindings(evidence))
+}
+
+/// One sentence for all the servers it's true of, instead of the same one for each.
+func dnsFindings(_ all: [(server: String, finding: String)]) -> String {
+    var findings: [String] = []
+    for one in all where !findings.contains(one.finding) { findings.append(one.finding) }
+    return findings.map { finding in
+        "Lookups to \(ListFormatter.localizedString(byJoining: all.filter { $0.finding == finding }.map(\.server))) \(finding)"
+    }.joined(separator: " ")
 }
 
 func unansweredExitCheck(_ transport: String) -> ExitCheck {
@@ -300,7 +309,7 @@ extension Monitor {
         guard let ip else { return missingIpv6Check(ipv4Answered: ipv4Answered, pathSupportsIPv6: pathSupportsIPv6) }
 
         let located = await diagnosticLocation(ip)
-        var check = ExitCheck(state: .unknown, ip: ip, isp: located?.isp, message: "")
+        var check = ExitCheck(state: .unknown, ip: ip, isp: located?.isp, countryCode: located?.countryCode, message: "")
         guard let located, let code = located.countryCode else {
             check.message = "You have IPv6 (\(ip)) but its location couldn't be resolved."
             check.reason = "Can't locate"
@@ -354,11 +363,11 @@ extension Monitor {
         for other in others {
             guard let located = await diagnosticLocation(other), let code = located.countryCode else { continue }
             if code != exitCode {
-                return ExitCheck(state: .leak, ip: other, isp: located.isp,
+                return ExitCheck(state: .leak, ip: other, isp: located.isp, countryCode: code,
                                  message: "UDP leaves from \(other) in \(located.place) while your IP exits in \(baseline.place). WebRTC shows sites that address: UDP is bypassing the tunnel.")
             }
             if settings.ispMode == .allowlist, !settings.expectedIsps.isEmpty, let isp = located.isp, !ispMatches(isp, settings.expectedIsps) {
-                return ExitCheck(state: .leak, ip: other, isp: isp,
+                return ExitCheck(state: .leak, ip: other, isp: isp, countryCode: code,
                                  message: "UDP leaves from \(other) in \(located.place) through \(isp), which isn't one of your expected providers.")
             }
             places.append(located)
@@ -386,17 +395,6 @@ extension Monitor {
         }
     }
 
-    /// Every open leak-check issue, for the status window's hero and the menu's header: leaks, and UDP
-    /// from another address in the same place, which isn't a leak but still shows sites two addresses.
-    var connectionIssues: [String] {
-        (leaking ? [leakHeadline] : []) + (leak.udp.state == .differs ? ["UDP leaves from another address"] : [])
-    }
-
-    var leakHeadline: String {
-        let paths = [("DNS", leak.dns.state == .leak), ("IPv6", leak.ipv6.state == .leak), ("UDP", leak.udp.state == .leak)].filter(\.1).map(\.0)
-        return "\(ListFormatter.localizedString(byJoining: paths.isEmpty ? ["DNS"] : paths)) leak"
-    }
-
     /// Notifies once per distinct leak; the menu bar shows it for as long as it lasts.
     private func announceLeaks() {
         let messages = [leak.ipv6.state == .leak ? leak.ipv6.message : nil, leak.udp.state == .leak ? leak.udp.message : nil,
@@ -407,7 +405,18 @@ extension Monitor {
         guard key != leakAlertKey else { return }
         leakAlertKey = key
         log.warning("Leak detected: \(key)")
-        notify(leakHeadline, messages.joined(separator: " "), sound: true, topic: "leak")
+        let found: [Clue.ID?] = [leak.ipv6.state == .leak ? .connection : nil, leak.udp.state == .leak ? .calls : nil, leak.dns.state == .leak ? .lookups : nil]
+        let words = giveawayWords(found.compactMap { $0 })
+        notify(words.title, words.body, sound: true, topic: "leak")
+    }
+
+    /// What gives you away, in the window's words. Several at once are one message, which only names them.
+    func giveawayWords(_ ids: [Clue.ID]) -> (title: String, body: String) {
+        let found = clues.filter { ids.contains($0.id) }
+        if found.count == 1 { return (found[0].id.givesAway, found[0].note) }
+        let names = found.map { $0.id.givesAway.replacingOccurrences(of: " gives? you away", with: "", options: .regularExpression).lowercased() }
+        let list = names.dropLast().joined(separator: ", ") + " and " + (names.last ?? "")
+        return ("\(found.count) things give you away", list.prefix(1).uppercased() + list.dropFirst() + ". Open Whereabouts to see how.")
     }
 }
 
