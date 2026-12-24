@@ -39,6 +39,7 @@ shot() { # shot <file> <window title> <demo args...>
   kill "$pid"
   sleep 1
 }
+shot setup.png Whereabouts setup -theme light
 shot status.png Whereabouts safe -theme light
 shot blocked-dark.png Whereabouts blocked -theme dark
 shot settings-location.png Settings safe -theme light --settings "Your Rule"

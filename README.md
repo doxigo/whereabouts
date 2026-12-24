@@ -4,7 +4,7 @@
 
 A macOS menu-bar app that keeps checking where the internet thinks your Mac is, and warns you or cuts the network when that place is wrong.
 
-Whereabouts doesn't ask whether your VPN is connected. It asks where you appear to be and acts on that answer. On an interval it looks up the location of your public IP, checks it against your rules, and shows the answer in the menu bar as a place: a country code, a flag or a city.
+Websites guess where you are from your IP address. A VPN changes that place, but it can drop or switch servers without telling you. Whereabouts doesn't ask whether your VPN is connected. It asks where you appear to be, over and over, and compares the answer with the countries you chose. The menu bar shows that place as a country code, a flag or a city. The main window says it in one sentence, with a map, and tells you what to do when something is wrong.
 
 > [!TIP]
 > **Pairs with [Alibi](https://github.com/doxigo/alibi), its companion browser extension.** Whereabouts covers the Mac: where your IP appears to be, and whether the Mac's time zone, region, DNS, IPv6 and UDP tell the same story. Alibi covers the browser: a Chrome extension that sets the time zone, geolocation and locale sites see to match your VPN, for every site or one at a time. Run both and the Mac and the browser agree with your connection. See what sites see on Alibi's [check page](https://doxigo.github.io/alibi/).
@@ -16,9 +16,13 @@ Whereabouts doesn't ask whether your VPN is connected. It asks where you appear 
   <img alt="Menu bar: an all-clear stamp next to PT and the home clock, a leak stamp, and the kill switch's Blocked stamp" src="Branding/screenshots/menubar.png" width="494">
 </picture>
 
-| All clear | Kill switch engaged, dark mode | Country rules |
-|---|---|---|
-| <img src="Branding/screenshots/status.png" alt="Status window: the IP is in Portugal, an allowed country, and bank.example's Lisbon rule is satisfied" width="260"> | <img src="Branding/screenshots/blocked-dark.png" alt="Status window in dark mode: the IP moved to the United States, traffic is blocked at the firewall, with an Unblock Network button" width="260"> | <img src="Branding/screenshots/settings-location.png" alt="Settings, Location tab: allowlist mode with Portugal, Netherlands and Germany allowed" width="260"> |
+| Everything is fine | The internet is stopped, in dark mode |
+|---|---|
+| <img src="Branding/screenshots/status.png" alt="Main window: a map with Portugal highlighted and a check mark on Lisbon. It says: You appear to be in Portugal. Below it, nothing gives you away, bank.example sees Lisbon, and the internet stops if you slip." width="380"> | <img src="Branding/screenshots/blocked-dark.png" alt="Main window in dark mode: a map with the United States in red, where you'd appear, and Portugal, where you should be. It says: Your internet is stopped. The buttons are Go Online Anyway for 2 Minutes and Change Countries." width="380"> |
+
+| The first start | Your rule in Settings |
+|---|---|
+| <img src="Branding/screenshots/setup.png" alt="First start: Where should you appear to be? Portugal is already chosen because you appear there now. You can add countries from a list or click them on the map." width="330"> | <img src="Branding/screenshots/settings-location.png" alt="Settings, Your Rule: Stay in Portugal, the Netherlands, or Germany. If you slip, stop the internet and tell me. The three countries are highlighted on a map you can click." width="430"> |
 
 The screenshots use made-up data from the app's demo mode (`--demo`). `Branding/screenshots.sh` regenerates them. `--demo setup` walks you through the first start without changing anything on your Mac.
 
@@ -31,7 +35,7 @@ The screenshots use made-up data from the app's demo mode (`--demo`). `Branding/
 - **ISP checks.** Keep an allowlist of expected ISPs, and get an alert when the ISP changes.
 - **Leak checks.** It also checks the quieter ways a location leaks: the IPv6 exit, the address UDP leaves from, and the DNS resolvers. UDP is what WebRTC uses, so its address is one any page can read. When it's another address in the same place, as happens when a proxy sends some connections out a second address, Whereabouts flags it without calling it a leak: the place is right, but a site sees two addresses for one visitor. A leak sends a notification, but it never engages the kill switch.
 - **Alerts.** Choose how a wrong location reaches you: a colored menu-bar item, a notification, a sound, a red line along the top of every screen. The notification says where you appear to be and whether your internet was stopped. When macOS has notifications from Whereabouts turned off, the main window and Settings say so. Turning the VPN off on purpose? **Pause for 1 Hour** in the menu holds the alerts and the kill switch.
-- **Kill switch.** Cuts internet traffic on a country or ISP violation, or on a per-site rule that asks for it. If you unblock by hand, you get two minutes to reconnect your VPN: if the location still isn't allowed then, it blocks again. It re-arms sooner once every check is clear. Allowing the place you're in also brings the internet back, and so does removing the rule that stopped it. A change in Settings that would cut you off where you are asks first. When macOS can start the VPN that was up before, the main window offers to reconnect it. Until a check passes, only the VPN and Whereabouts' own lookups get through. With **Make sure first** on (Settings > Advanced) and the default services, a second provider cross-checks location violations. If the two disagree, the kill switch waits for the next check to agree.
+- **Kill switch.** The app calls it **Stop the internet** (Settings > Your Rule). It cuts internet traffic on a country or ISP violation, or on a per-site rule that asks for it. If you unblock by hand, you get two minutes to reconnect your VPN: if the location still isn't allowed then, it blocks again. It re-arms sooner once every check is clear. Allowing the place you're in also brings the internet back, and so does removing the rule that stopped it. A change in Settings that would cut you off where you are asks first. When macOS can start the VPN that was up before, the main window offers to reconnect it. Until a check passes, only the VPN and Whereabouts' own lookups get through. With **Make sure first** on (Settings > Advanced) and the default services, a second provider cross-checks location violations. If the two disagree, the kill switch waits for the next check to agree.
 - **Per-app kill switch.** In **Settings > Advanced > App Protection**, add sensitive apps and optionally pin the Mac's public IPv4 address. Enable app protection in a build with the signed network filter. Leave the Mac-wide kill switch off to block only selected apps. Local builds can save your list before signing. [Setup and limits](#per-app-protection)
 - **Hold the network during sleep.** Apps reconnect the moment the Mac wakes, often before the VPN does, and that first connection goes out over your own ISP. With **Hold while waking up** on (Settings > Advanced, off by default, needs the kill switch), Whereabouts blocks traffic as the Mac goes to sleep and lifts the block once the first check after waking finds your location allowed. While it holds, only your VPN and Whereabouts' own lookups get through. See [the details](#holding-the-network-during-sleep).
 - **Computer name.** The router and every device on the network you join can see your Mac's name, VPN or not, and macOS names it after you by default (Alice's MacBook Pro). Whereabouts warns while the name includes yours, and Settings › Blend In renames the Mac (and its `.local` name) after asking for your admin password once.
@@ -116,7 +120,7 @@ Some setups can't get through a hold, so you'd unblock by hand after waking:
 
 A VPN running on your router needs none of this: the Mac has nothing to reconnect, and the check goes out straight away.
 
-The current app uses version 6 of the helper to verify firewall cleanup and retain any PF reference that fails to release. An older helper shows **Not set up yet** in Settings > Your Rule and asks for the admin password once more.
+The current app uses version 7 of the helper to verify firewall cleanup and retain any PF reference that fails to release. An older helper shows **Not set up yet** in Settings > Your Rule and asks for the admin password once more.
 
 ### Where lookups go
 
