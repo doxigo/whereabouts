@@ -195,7 +195,7 @@ extension Monitor {
         var told = false
         func once() { if !told { told = true; tell() } }
         let late = Task {
-            try? await Task.sleep(for: .milliseconds(testing ? 50 : 3000))
+            try? await Task.sleep(for: .milliseconds(testing ? 500 : 3000))
             if !Task.isCancelled { once() }
         }
         await reconcileProtection()

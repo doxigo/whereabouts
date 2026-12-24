@@ -8,9 +8,9 @@ let testedApp: Bundle = {
     exit(1)
 }()
 let testMode = CommandLine.arguments.dropFirst().first ?? "--selftest"
-/// Before the rest, because windows and pictures need the real main thread, and dispatchMain() below gives it away.
 // As with a mouse: scroll bars that take room of their own, so nothing may move when one comes.
 UserDefaults.standard.setVolatileDomain(["AppleShowScrollBars": "Always"], forName: UserDefaults.argumentDomain)
+/// Before the rest, because these run the run loop themselves.
 let onMainThread = testMode == "--selftest" ? menuRowTests() + drawingTests() : []
 Task { @MainActor in
     switch testMode {
@@ -25,4 +25,5 @@ Task { @MainActor in
     default: print("Unknown test mode"); exit(2)
     }
 }
-dispatchMain()
+// Not dispatchMain(), which gives the main thread away: on macOS 26 SwiftUI waits for it forever to update a window from above.
+while true { RunLoop.main.run(mode: .default, before: .distantFuture) }

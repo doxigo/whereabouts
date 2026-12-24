@@ -95,7 +95,7 @@ private let toronto = Location(ip: "198.51.100.1", country: "Canada", countryCod
 
     (m, out) = watched()
     m.firewall = { [weak out] _ in
-        try await Task.sleep(for: .milliseconds(400))
+        try await Task.sleep(for: .milliseconds(1500))
         out?.order.append("engaged")
         return "active"
     }
@@ -134,9 +134,15 @@ private let toronto = Location(ip: "198.51.100.1", country: "Canada", countryCod
           "a network change while stopping still brings the message, without claiming where you are")
 
     (m, out) = watched()
-    m.firewall = { command in try await Task.sleep(for: .milliseconds(40)); return command == "release" ? "inactive" : "active" }
+    // The stop takes until the next check has seen that all is well, however fast this Mac is.
+    var stopping = false
+    m.firewall = { [weak m] command in
+        stopping = true
+        while command != "release", let m, m.geo.kind != .safe { try await Task.sleep(for: .milliseconds(1)) }
+        return command == "release" ? "inactive" : "active"
+    }
     let slow = m, slip = Task { _ = await slow.checkGeo() }
-    try? await Task.sleep(for: .milliseconds(10))
+    while !stopping { try? await Task.sleep(for: .milliseconds(1)) }
     m.markChecking()
     m.lookup = { (lisbon, .ipWho) }
     await m.checkGeo()
