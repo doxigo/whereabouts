@@ -554,9 +554,9 @@ import SwiftUI
         Answer.Step.goOnline(paused: false).run(m)
         RunLoop.main.run(until: Date() + 0.05)
     }
-    let still = [(before != nil && before == stopped && before == after, "a stop that comes or goes leaves the map where it is"),
-                 (spots[0] != nil && spots.allSatisfy { $0 == spots[0] }, "clicking countries for a website leaves its map where it is"),
-                 (tries[0] != nil && tries.allSatisfy { $0 == tries[0] }, "trying a country leaves the map where it is"),
+    let still = [(before != nil && before == stopped && before == after, "a stop that comes or goes leaves the map where it is: \([before, stopped, after])"),
+                 (spots[0] != nil && spots.allSatisfy { $0 == spots[0] }, "clicking countries for a website leaves its map where it is: \(spots)"),
+                 (tries[0] != nil && tries.allSatisfy { $0 == tries[0] }, "trying a country leaves the map where it is: \(tries)"),
                  (clicked == ["ES", "ES"], "a double-click on a country counts once"),
                  (pressed == [1, 0], "nor does a double-click press what comes up where a button was")]
 

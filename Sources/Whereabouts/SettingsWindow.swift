@@ -93,6 +93,7 @@ struct HomeSwitch: ToggleStyle {
 /// A page: what it's about in large type, then its groups.
 struct SettingsForm<Content: View>: View {
     @Environment(Monitor.self) private var m
+    @State private var bar = scrollBarWidth()
     let title: String
     let detail: String?
     let content: Content
@@ -105,7 +106,7 @@ struct SettingsForm<Content: View>: View {
 
     var body: some View {
         let parent = m.settingsPage.parent
-        ScrollView {
+        GeometryReader { room in ScrollView { VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 if parent != m.settingsPage {
                     Button { m.settingsPage = parent } label: {
@@ -121,11 +122,20 @@ struct SettingsForm<Content: View>: View {
             .padding(.horizontal, 30).padding(.top, 10).padding(.bottom, 6)
             Form { content }.labeledContentStyle(RoomyRow()).formStyle(.grouped).scrollDisabled(true).fixedSize(horizontal: false, vertical: true)
         }
+        // Room for a scroll bar that's always shown, also while the page is too short for one: a map you're clicking stays as it is.
+        .frame(width: max(0, room.size.width - bar)).frame(maxWidth: .infinity, alignment: .leading)
+        } }
+        .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in bar = scrollBarWidth() }
         .scrollContentBackground(.hidden)
         .background(Color.window)
         .navigationTitle("Settings").navigationBarBackButtonHidden()
         .untitled()
     }
+}
+
+/// None for one that only shows while you scroll, as with a trackpad.
+@MainActor private func scrollBarWidth() -> CGFloat {
+    NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
 }
 
 /// The Form's own row, with more room above and below. Toggles and pickers are made of it too.
